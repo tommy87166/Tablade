@@ -63,8 +63,11 @@ def test_excel_errors(tmp_path):
     with pytest.raises(InputError, match="沒有工作表「沒有」（有：明細、說明）"):
         scan_parts(["x.xlsx"], "excel", "auto", tmp_path, sheet="沒有")
     (tmp_path / "fake.xlsx").write_text("不是 Excel", encoding="utf-8")
-    with pytest.raises(InputError, match="不是讀得了的 Excel 檔"):
+    with pytest.raises(InputError, match="其實是文字檔，不是 Excel 檔"):
         scan_parts(["fake.xlsx"], "excel", "auto", tmp_path)
+    (tmp_path / "broken.xlsx").write_bytes(b"PK\x03\x04" + bytes(100))
+    with pytest.raises(InputError, match="不是讀得了的 Excel 檔"):
+        scan_parts(["broken.xlsx"], "excel", "auto", tmp_path)
     # Excel 檔用文字的讀取方式：直接告訴使用者要換讀取方式
     with pytest.raises(InputError, match="是 Excel 檔：讀取方式請選「Excel 工作表」"):
         scan_parts(["x.xlsx"], "text_lines", "auto", tmp_path)

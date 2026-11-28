@@ -68,9 +68,19 @@ def test_reader_errors_are_in_english(tmp_path):
         sources.scan_parts(["明細.xlsx"], "csv", "auto", tmp_path)
     with pytest.raises(InputError, match=r'sheet "沒有" \(sheets: '):
         sources.scan_parts(["明細.xlsx"], "excel", "auto", tmp_path, sheet="沒有")
-    (tmp_path / "壞.xlsx").write_bytes(b"not excel")
-    with pytest.raises(excel.ExcelError, match="is not a readable Excel file: "):
+    (tmp_path / "壞.xlsx").write_bytes(b"PK\x03\x04" + bytes(100))
+    with pytest.raises(excel.ExcelError, match=r"is not a readable Excel file \("):
         excel.sheet_names(tmp_path / "壞.xlsx")
+    (tmp_path / "文字.xlsx").write_bytes(b"not excel")
+    with pytest.raises(excel.ExcelError, match="is actually a text file, not an Excel file"):
+        excel.sheet_names(tmp_path / "文字.xlsx")
+    (tmp_path / "x.xls").write_text(
+        '<?xml version="1.0"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet">'
+        "<Worksheet><Table><Row>",
+        encoding="utf-8",
+    )
+    with pytest.raises(InputError, match=r"malformed XML \(line 1, column "):
+        sources.scan_parts(["x.xls"], "excel", "auto", tmp_path)
     (tmp_path / "壞.parquet").write_bytes(b"not parquet")
     with pytest.raises(InputError, match=r"^Cannot read .+ \(not a Parquet file\?\): "):
         sources.scan_parts(["壞.parquet"], "parquet", "auto", tmp_path)

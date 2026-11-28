@@ -12,7 +12,7 @@ import random
 import unicodedata
 import zipfile
 import zlib
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -392,6 +392,181 @@ def write_excel_export(path: str | Path, n: int = 20, seed: int = 0) -> Path:
     """明細在第一個工作表「明細」，另外有一個「說明」工作表。"""
     rows, _ = excel_export(n, seed)
     return write_xlsx(path, {"明細": rows, "說明": [["這是假資料，只用來測試讀 Excel"]]})
+
+
+# ── XML 試算表（SpreadsheetML 2003：有些系統「匯出 Excel」產生的 .xls 其實是這種 XML）──────────
+
+XML_SHEET_NS = "urn:schemas-microsoft-com:office:spreadsheet"
+
+
+class RawCell:
+    """XML 試算表裡照原樣寫的一格：``ss:Type`` 與文字（例如錯誤值 ``RawCell("Error", "#N/A")``）。"""
+
+    def __init__(self, kind: str, text: str) -> None:
+        self.kind = kind
+        self.text = text
+
+
+XmlValue = str | int | float | date | bool | RawCell | None
+
+
+def _xml_number(value: float, excel_numbers: bool) -> str:
+    if isinstance(value, int):
+        return str(value)
+    if not excel_numbers:
+        return repr(value)
+    text = f"{value:.15g}"  # Excel 自己存檔時：15 位有效數字還原不回來的才寫 17 位
+    return text if float(text) == value else f"{value:.17g}"
+
+
+def _xml_data(value: XmlValue, excel_numbers: bool) -> tuple[str, str]:
+    if isinstance(value, RawCell):
+        return value.kind, escape(value.text)
+    if isinstance(value, bool):
+        return "Boolean", "1" if value else "0"
+    if isinstance(value, int | float):
+        return "Number", _xml_number(value, excel_numbers)
+    if isinstance(value, datetime):
+        return "DateTime", value.strftime("%Y-%m-%dT%H:%M:%S.") + f"{value.microsecond // 1000:03d}"
+    if isinstance(value, date):
+        return "DateTime", value.isoformat() + "T00:00:00.000"
+    text = escape(str(value)).replace("\r", "&#13;").replace("\n", "&#10;")
+    return "String", text
+
+
+def xml_sheet_text(
+    sheets: dict[str, list[list[XmlValue] | None]],
+    *,
+    indexes: bool = False,
+    merges: dict[tuple[str, int, int], tuple[int, int]] | None = None,
+    prefix: bool = False,
+    excel_numbers: bool = False,
+    comment: bool = False,
+) -> str:
+    """XML 試算表的內容（格式同 ``write_xlsx``：每個工作表一串列，``None`` 是整列空白）。
+
+    - ``indexes``：空白的格、列不寫，用 ``ss:Index`` 跳過（Excel 存檔時的寫法）；否則寫成空的 ``<Cell/>``、``<Row/>``。
+    - ``merges``：（工作表, 第幾列, 第幾欄）（從 0 起）→（往右合併幾格, 往下合併幾列）；被合併的格不寫。
+    - ``prefix``：元素寫成 ``<ss:Row>`` 這種有前綴的寫法（沒有預設的命名空間）。
+    - ``excel_numbers``：數字照 Excel 自己存檔的寫法（還原不回來的寫 17 位有效數字）。
+    - ``comment``：表格中間放一個註解，裡面有會騙過位元組掃描的 ``<Row ss:Index="99">``。
+    """
+    q = "ss:" if prefix else ""
+    xmlns = (
+        f'xmlns:ss="{XML_SHEET_NS}"'
+        if prefix
+        else f'xmlns="{XML_SHEET_NS}" xmlns:ss="{XML_SHEET_NS}"'
+    )
+    merges = merges or {}
+    out = [
+        '<?xml version="1.0" encoding="UTF-8"?>\n<?mso-application progid="Excel.Sheet"?>\n',
+        f'<{q}Workbook {xmlns} xmlns:o="urn:schemas-microsoft-com:office:office" '
+        'xmlns:x="urn:schemas-microsoft-com:office:excel" '
+        'xmlns:html="http://www.w3.org/TR/REC-html40">\n',
+        f' <{q}Styles><{q}Style ss:ID="Default" ss:Name="Normal"/></{q}Styles>\n',
+    ]
+    for sheet, rows in sheets.items():
+        covered: set[tuple[int, int]] = set()
+        for (name, r, c), (across, down) in merges.items():
+            if name == sheet:
+                covered.update(
+                    (r + dr, c + dc)
+                    for dr in range(down + 1)
+                    for dc in range(across + 1)
+                    if dr or dc
+                )
+        out.append(
+            f' <{q}Worksheet ss:Name="{escape(sheet, {chr(34): "&quot;"})}">\n  <{q}Table>\n'
+        )
+        previous_row = 0
+        for r, row in enumerate(rows):
+            if comment and r == len(rows) // 2:
+                out.append('   <!-- 註解：<Row ss:Index="99"> 不是真的列 </Row> -->\n')
+            cells = row or []
+            if indexes and not any(v is not None for v in cells):
+                continue
+            row_attr = f' ss:Index="{r + 1}"' if r + 1 != previous_row + 1 else ""
+            previous_row = r + 1
+            parts = []
+            next_col = 0
+            for c, value in enumerate(cells):
+                if (r, c) in covered or (indexes and value is None):
+                    continue
+                attrs = f' ss:Index="{c + 1}"' if c != next_col else ""
+                across, down = merges.get((sheet, r, c), (0, 0))
+                if across:
+                    attrs += f' ss:MergeAcross="{across}"'
+                if down:
+                    attrs += f' ss:MergeDown="{down}"'
+                next_col = c + 1 + across
+                if value is None:
+                    parts.append(f"<{q}Cell{attrs}/>")
+                    continue
+                kind, text = _xml_data(value, excel_numbers)
+                parts.append(
+                    f'<{q}Cell{attrs}><{q}Data ss:Type="{kind}">{text}</{q}Data></{q}Cell>'
+                )
+            if parts:
+                out.append(f"   <{q}Row{row_attr}>" + "".join(parts) + f"</{q}Row>\n")
+            else:
+                out.append(f"   <{q}Row{row_attr}/>\n")
+        out.append(f"  </{q}Table>\n </{q}Worksheet>\n")
+    out.append(f"</{q}Workbook>\n")
+    return "".join(out)
+
+
+def write_xml_spreadsheet(
+    path: str | Path, sheets: dict[str, list[list[XmlValue] | None]], **options: bool
+) -> Path:
+    """寫一個 XML 試算表（UTF-8）；選項見 ``xml_sheet_text``。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(xml_sheet_text(sheets, **options), encoding="utf-8")  # type: ignore[arg-type]
+    return target
+
+
+def write_xml_export(path: str | Path, n: int = 20, seed: int = 0, **options: bool) -> Path:
+    """和 ``write_excel_export`` 同樣內容的 XML 試算表（系統「匯出 Excel」常見的寫法，副檔名常是 .xls）。"""
+    rows, _ = excel_export(n, seed)
+    sheets = {"明細": rows, "說明": [["這是假資料，只用來測試讀 Excel"]]}
+    return write_xml_spreadsheet(path, sheets, **options)  # type: ignore[arg-type]
+
+
+def write_large_xml_spreadsheet(path: str | Path, rows: int, seed: int = 0) -> Path:
+    """大的 XML 試算表（測串流、平行解析與實測速度）：一個「明細」工作表，偶爾有空白列（用 ``ss:Index`` 跳過）、
+    格子裡有換行的備註。一列一列寫，不會把整份放進記憶體。"""
+    rng = random.Random(seed)
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    head = xml_sheet_text(
+        {"明細": [["日期", "門市", "品號", "品名", "數量", "單價", "金額", "備註"]]}
+    )
+    head = head[: head.index("  </Table>")]
+    with target.open("w", encoding="utf-8") as f:
+        f.write(head)
+        line = 1
+        for i in range(rows):
+            code, name, price = rng.choice(ITEMS)
+            qty = rng.randint(1, 12)
+            day = date(2026, rng.randint(1, 12), rng.randint(1, 28))
+            note = "" if rng.random() < 0.8 else f"備註 {i}&#10;第二行"
+            skip = rng.random() < 0.01  # 偶爾跳過一列：空白列不寫，下一列用 ss:Index
+            line += 2 if skip else 1
+            index = f' ss:Index="{line}"' if skip else ""
+            f.write(
+                f"   <Row{index}>"
+                f'<Cell><Data ss:Type="DateTime">{day.isoformat()}T00:00:00.000</Data></Cell>'
+                f'<Cell><Data ss:Type="String">{rng.choice(STORES)}</Data></Cell>'
+                f'<Cell><Data ss:Type="String">{code}</Data></Cell>'
+                f'<Cell><Data ss:Type="String">{name}</Data></Cell>'
+                f'<Cell><Data ss:Type="Number">{qty}</Data></Cell>'
+                f'<Cell><Data ss:Type="Number">{price}</Data></Cell>'
+                f'<Cell><Data ss:Type="Number">{price * qty}</Data></Cell>'
+                + (f'<Cell><Data ss:Type="String">{note}</Data></Cell>' if note else "")
+                + "</Row>\n"
+            )
+        f.write("  </Table>\n </Worksheet>\n</Workbook>\n")
+    return target
 
 
 CATEGORIES = {"A": "文具", "B": "生活用品", "C": "3C"}
@@ -798,6 +973,7 @@ def write_all(directory: str | Path, seed: int = 0) -> list[Path]:
     examples/sales_detail.recipe.json 讀 明細_*.csv；examples/sales_report.recipe.json 讀 銷售報表.txt；
     examples/sales_excel.recipe.json 讀 明細.xlsx；examples/sales_combined.recipe.json 另外讀 品項對照.csv；
     examples/sales_zip.recipe.json 讀 2026-*.zip 裡的 HEADER 檔。
+    明細_匯出.xls 是同樣內容的 XML 試算表（副檔名是 .xls，內容是 XML），用「Excel 工作表」照樣讀得了。
     """
     out = Path(directory)
     return [
@@ -807,6 +983,7 @@ def write_all(directory: str | Path, seed: int = 0) -> list[Path]:
         write_simple_csv(out / "乾淨_utf8.csv", n=20, seed=seed + 2, encoding="utf-8-sig"),
         write_report(out / "銷售報表.txt", seed=seed, entries=20),
         write_excel_export(out / "明細.xlsx", n=20, seed=seed + 4),
+        write_xml_export(out / "明細_匯出.xls", n=20, seed=seed + 4),
         write_item_table(out / "品項對照.csv"),
         *write_zip_months(out, seed=seed),
     ]

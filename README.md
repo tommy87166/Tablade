@@ -90,7 +90,7 @@ Five needs drove this tool:
 | Window | [pywebview](https://pywebview.flowrl.com/) 6 | Native window (WebView2 on Windows, WKWebView on macOS). JS calls Python directly — **no HTTP server, no open port**. |
 | Front end | React 19 + TypeScript + Vite, [shadcn/ui](https://ui.shadcn.com/) (Radix + Tailwind CSS v4) | Built into **one self-contained HTML file** (~700 KB, ~200 KB gzipped) that Python loads as a string. |
 | Encoding | Python codecs | Auto-detects `utf-8-sig` → `cp950`; reports the first undecodable byte and line, or (line-by-line readers only) replaces undecodable characters with `�` and warns. |
-| Excel | [fastexcel](https://github.com/ToucanToco/fastexcel) (calamine) | Fast, read-only XLSX / XLS. |
+| Excel | [fastexcel](https://github.com/ToucanToco/fastexcel) (calamine) | Fast, read-only XLSX / XLS. XML Spreadsheets (SpreadsheetML 2003) are streamed with Python's built-in expat. |
 | Recipe | pydantic v2 | Validates recipe JSON. |
 | Packaging | PyInstaller 6 + uv | `onefile` and `onedir` builds from one lock file. |
 
@@ -100,7 +100,7 @@ Five needs drove this tool:
 |---|---|---|---|
 | `csv` | Clean CSV | all columns as text | ✅ M0 (system columns in M1) |
 | `text_lines` | Messy CSV / TXT reports — every physical line kept verbatim | `__source_file`, `__line_no`, `line` | M1 |
-| `excel` | XLSX / XLSM / XLS / ODS, one sheet or `*` for every sheet of every file — every row is data (no header row), every cell read as text | `__source_file`, `__line_no` (the Excel row number), `A`, `B`, `C`…; with `*` also `__sheet` (each sheet is processed as its own source) | ✅ M4 |
+| `excel` | XLSX / XLSM / XLS / ODS, and XML Spreadsheets that some systems export as `.xls` (the format is detected from the content, not the extension; XML Spreadsheets are streamed, so large exports stay in fixed memory), one sheet or `*` for every sheet of every file — every row is data (no header row), every cell read as text | `__source_file`, `__line_no` (the Excel row number), `A`, `B`, `C`…; with `*` also `__sheet` (each sheet is processed as its own source) | ✅ M4 |
 | `parquet` | Parquet files — columns and types as stored; the file's own `__` columns are kept as ordinary columns renamed to 原始… | `__source_file` (file name), `__line_no` (row number), all columns | ✅ M5 |
 | `stages` | The results of earlier stages — each source stays its own source (named `@stage／file`); append them with *Combine source files* | `__stage`, the upstream system columns (warnings still point at the original lines), all columns | ✅ M5 |
 

@@ -43,7 +43,7 @@ from tablade.dtypes import type_label
 from tablade.usage import worker_memory
 
 from ..i18n import t
-from . import excel, zip_lines
+from . import excel, xml_sheet, zip_lines
 from .encoding import AUTO_ORDER, SUPPORTED, DecodeError
 from .transcode import (
     ANY,
@@ -328,6 +328,7 @@ def clear_staging() -> None:
     global _staging, _staging_lock
     with _lock:
         _cache.clear()
+        _xml_cache.clear()
         if _staging_lock is not None:
             _staging_lock.close()  # 先放開鎖檔，Windows 才刪得掉
             _staging_lock = None
@@ -1657,7 +1658,8 @@ def scan_parts(
                 parts.append(part)
                 files.append(info)
             continue
-        if excel.is_excel(path):
+        if excel.is_excel(path) and excel.file_kind(path) in excel.WORKBOOK_KINDS:
+            # 看內容：副檔名是 .xls、內容其實是文字的檔照樣讀；一般的 .xml 也可以逐行讀取
             raise InputError(
                 t(
                     f"「{name}」是 Excel 檔：讀取方式請選「Excel 工作表」",
@@ -1812,7 +1814,12 @@ def _scan_parquet(path: Path, name: str, progress: Progress) -> tuple[pl.LazyFra
 def _scan_excel(
     path: Path, sheet: str, name: str, progress: Progress
 ) -> list[tuple[Part, SourceFile]]:
-    """一個 Excel 檔：一個工作表一個來源；工作表是 ``*`` 時讀全部工作表，多一個 __sheet 欄。"""
+    """一個 Excel 檔：一個工作表一個來源；工作表是 ``*`` 時讀全部工作表，多一個 __sheet 欄。
+
+    XML 試算表（看內容判斷，不看副檔名）走 ``_scan_xml_sheet``：串流解析成暫存的 Parquet。
+    """
+    if excel.file_kind(path) == excel.XML_SHEET:
+        return _scan_xml_sheet(path, sheet, name, progress)
     _report(progress, t("讀取 Excel", "Reading Excel"), name, 0, 0)
     size, digest = path.stat().st_size, excel.sha256(path)
     try:
@@ -1827,6 +1834,288 @@ def _scan_excel(
         return out
     except excel.ExcelError as err:
         raise InputError(str(err)) from None
+
+
+# ── XML 試算表（docs/xml-spreadsheet-plan.md）──────────────────────────────
+
+XML_ENCODING = "excel-xml"
+"""XML 試算表在 ``SourceFile.encoding``（處理紀錄的 ``inputs[].encoding``）寫這個；一般的 Excel 是 ``excel``。"""
+XML_SEGMENT = 16 << 20
+"""平行解析時每一段的大小。"""
+_NDJSON_SCHEMA = {"n": pl.Int64, "c": pl.List(pl.String)}
+
+
+@dataclass(frozen=True)
+class XmlSheet:
+    name: str
+    files: tuple[Path, ...]
+    """依序的暫存 Parquet（``__line_no``、``A``、``B``…；欄數可能各不相同，掃描時補齊）。"""
+    rows: int
+    """列數＝最後一個有值的列的列號（之後的空白列不算，和讀 xlsx 一樣）。"""
+    width: int
+
+
+@dataclass(frozen=True)
+class XmlPrepared:
+    folder: Path
+    sha256: str
+    bytes: int
+    sheets: tuple[XmlSheet, ...]
+
+
+_xml_cache: dict[tuple[str, int, int], XmlPrepared] = {}
+
+
+class _SegmentFailed(RuntimeError):
+    """平行解析的某一段讀不了（可能是切錯位置）：改成整份解析，才有正確的訊息與行號。"""
+
+
+def _xml_alive(prepared: XmlPrepared) -> bool:
+    return prepared.folder.exists() and all(
+        f.exists() for sheet in prepared.sheets for f in sheet.files
+    )
+
+
+def _piece_to_parquet(piece: xml_sheet.Piece, offset: int) -> Path:
+    """一個 NDJSON 暫存檔轉成 Parquet（列號加上 ``offset``），刪掉 NDJSON。"""
+    src = Path(piece.path)
+    target = src.with_suffix(".parquet")
+    columns = [
+        pl.col("c").list.get(i, null_on_oob=True).alias(excel.column_letter(i))
+        for i in range(piece.width)
+    ]
+    pl.scan_ndjson(src, schema=_NDJSON_SCHEMA).select(
+        (pl.col("n") + offset).alias(LINE_NO), *columns
+    ).sink_parquet(target, compression="zstd")
+    src.unlink()
+    return target
+
+
+class _XmlAssembly:
+    """平行解析時，依序把一個工作表的每一段接起來：相對的列號加上前一段的結尾。"""
+
+    def __init__(self, name: str, folder: Path) -> None:
+        self.name = name
+        self.folder = folder
+        self.base = 0
+        self.files: list[Path] = []
+        self.last = 0
+        self.width = 0
+
+    def add(self, result: xml_sheet.SheetResult) -> None:
+        gap_done = result.first_abs is None
+        for piece in result.pieces:
+            if not piece.relative and not gap_done:
+                self._gap(result)
+                gap_done = True
+            self.files.append(_piece_to_parquet(piece, self.base if piece.relative else 0))
+        if not gap_done:
+            self._gap(result)
+        if result.last_data:
+            self.last = result.last_data + (self.base if result.last_relative else 0)
+        self.width = max(self.width, result.width)
+        self.base = result.end if result.first_abs is not None else self.base + result.end
+
+    def _gap(self, result: xml_sheet.SheetResult) -> None:
+        """這段第一個 ``ss:Index`` 跳過的列：補成空白列（只有列號）。"""
+        start = self.base + result.rel_rows + 1
+        first = result.first_abs or start
+        if first < start or first - start > xml_sheet.MAX_GAP:
+            raise _SegmentFailed("ss:Index")
+        if first > start:
+            target = self.folder / f"gap-{len(self.files):06d}-{start}.parquet"
+            pl.DataFrame(
+                {LINE_NO: pl.int_range(start, first, dtype=pl.Int64, eager=True)}
+            ).write_parquet(target)
+            self.files.append(target)
+
+    def finish(self) -> XmlSheet:
+        return XmlSheet(self.name, tuple(self.files), self.last, self.width)
+
+
+def _xml_parallel(
+    path: Path,
+    name: str,
+    found: xml_sheet.Structure,
+    folder: Path,
+    progress: Progress,
+    pool: ProcessPoolExecutor,
+    step: int,
+) -> list[XmlSheet]:
+    """切段、同時解析；在路上的段最多「工作程序數 × 2」個。開不了工作程序時丟出 ``PoolUnavailable``，
+    某一段讀不了時丟出 ``_SegmentFailed``。"""
+    jobs: list[xml_sheet.SegmentJob] = []
+    owners: list[int] = []
+    for i, span in enumerate(found.sheets):
+        if span.body_start < 0:
+            continue
+        bounds = xml_sheet.cuts(path, span, step)
+        head, tail = found.head(span), found.tail(span)
+        for j in range(len(bounds) - 1):
+            prefix = str(folder / f"p{i:03d}-{j:06d}")
+            jobs.append((str(path), bounds[j], bounds[j + 1], head, tail, prefix))
+            owners.append(i)
+    sheets = [_XmlAssembly(span.name, folder) for span in found.sheets]
+    ahead = 2 * max(getattr(pool, "_max_workers", 1), 1)
+    pending: collections.deque[tuple[int, Any]] = collections.deque()
+    label = t("讀取 XML 試算表", "Reading XML Spreadsheet")
+    total = found.size
+
+    def submit(k: int) -> None:
+        try:
+            pending.append((k, pool.submit(xml_sheet.parse_segment, jobs[k])))
+        except (OSError, RuntimeError, BrokenProcessPool) as err:
+            raise PoolUnavailable(str(err)) from err
+
+    following = 0
+    try:
+        while following < len(jobs) and len(pending) < ahead:
+            submit(following)
+            following += 1
+        while pending:
+            k, future = pending.popleft()
+            try:
+                result = future.result()
+            except BrokenProcessPool as err:
+                raise PoolUnavailable(str(err)) from err
+            if isinstance(result, str):
+                raise _SegmentFailed(result)
+            sheets[owners[k]].add(result)
+            _report(progress, label, name, jobs[k][2], total)
+            if following < len(jobs):
+                submit(following)
+                following += 1
+    finally:
+        for _, future in pending:
+            future.cancel()
+        with contextlib.suppress(Exception):
+            wait_futures([future for _, future in pending])
+    return [sheet.finish() for sheet in sheets]
+
+
+def _xml_single(path: Path, name: str, folder: Path, progress: Progress) -> list[XmlSheet]:
+    """整份從頭解析（這個程序裡）：每寫滿一個暫存檔就轉成 Parquet。"""
+    label = t("讀取 XML 試算表", "Reading XML Spreadsheet")
+    total = path.stat().st_size
+    results = xml_sheet.parse_document(
+        path,
+        name,
+        str(folder / "d"),
+        on_piece=lambda piece: _piece_to_parquet(piece, 0),
+        progress=lambda done: _report(progress, label, name, done, total),
+    )
+    return [
+        XmlSheet(
+            r.name,
+            tuple(Path(piece.path).with_suffix(".parquet") for piece in r.pieces),
+            r.last_data,
+            r.width,
+        )
+        for r in results
+    ]
+
+
+def prepare_xml_sheet(
+    path: Path,
+    name: str,
+    progress: Progress = None,
+    *,
+    pool: ProcessPoolExecutor | None = None,
+    parallel_min: int | None = None,
+    segment: int | None = None,
+) -> XmlPrepared:
+    """XML 試算表：解析全部的工作表，寫成暫存的 Parquet（依路徑＋大小＋修改時間快取）。
+
+    大檔（``PARALLEL_MIN`` 以上）切段同時解析；有註解等不能直接切的寫法、某一段讀不了、開不了工作程序時
+    改成整份解析（``pool`` 是自我檢測或測試傳的，開不了時照原樣丟出 ``PoolUnavailable``）。
+    讀不了（格式有誤、有 DOCTYPE…）時丟出 ``InputError``，暫存整個刪掉。
+    """
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+    with _lock:
+        cached = _xml_cache.get(key)
+        if cached is not None and _xml_alive(cached):
+            return cached
+    folder = staging_dir() / ("xml-" + hashlib.sha256(repr(key).encode()).hexdigest()[:24])
+
+    def fresh() -> None:
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+
+    fresh()
+    check = t("檢查 XML 試算表", "Checking XML Spreadsheet")
+    try:
+        found = xml_sheet.cached_structure(
+            path, lambda done: _report(progress, check, name, done, stat.st_size)
+        )
+        workers = pool
+        if workers is None and found.simple:
+            minimum = PARALLEL_MIN if parallel_min is None else parallel_min
+            workers = _pick_pool(stat.st_size, minimum)
+        sheets: list[XmlSheet] | None = None
+        if workers is not None and found.simple:
+            try:
+                sheets = _xml_parallel(
+                    path, name, found, folder, progress, workers, segment or XML_SEGMENT
+                )
+            except _SegmentFailed:
+                fresh()
+            except PoolUnavailable:
+                if pool is not None:
+                    raise
+                _give_up_pool()
+                fresh()
+        if sheets is None:
+            sheets = _xml_single(path, name, folder, progress)
+    except xml_sheet.XmlSheetError as err:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise InputError(str(err)) from None
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    prepared = XmlPrepared(folder, found.sha256, stat.st_size, tuple(sheets))
+    with _lock:
+        _xml_cache[key] = prepared
+    return prepared
+
+
+def _xml_frame(sheet: XmlSheet, name: str, with_sheet: bool) -> pl.LazyFrame:
+    """一個工作表的 LazyFrame：欄位和 ``excel.read_sheet`` 一樣。"""
+    columns = [excel.column_letter(i) for i in range(sheet.width)]
+    sheet_column = [pl.lit(sheet.name, dtype=pl.String).alias(SHEET)] if with_sheet else []
+    if not sheet.files or sheet.rows == 0:
+        schema = {SOURCE_FILE: pl.String, **({SHEET: pl.String} if with_sheet else {})}
+        return pl.LazyFrame(schema={**schema, LINE_NO: pl.Int64})
+    lf = pl.scan_parquet(
+        list(sheet.files),
+        schema={LINE_NO: pl.Int64, **dict.fromkeys(columns, pl.String)},
+        missing_columns="insert",
+    )
+    return lf.filter(pl.col(LINE_NO) <= sheet.rows).select(
+        pl.lit(name, dtype=pl.String).alias(SOURCE_FILE), *sheet_column, LINE_NO, *columns
+    )
+
+
+def _scan_xml_sheet(
+    path: Path, sheet: str, name: str, progress: Progress
+) -> list[tuple[Part, SourceFile]]:
+    prepared = prepare_xml_sheet(path, name, progress)
+    names = [s.name for s in prepared.sheets]
+    if not names:
+        raise InputError(str(excel.no_sheets(name)))
+    if sheet == excel.ALL_SHEETS:
+        out = []
+        for one in prepared.sheets:
+            info = SourceFile(
+                name, prepared.bytes, prepared.sha256, XML_ENCODING, one.rows, sheet=one.name
+            )
+            out.append(((info.name, _xml_frame(one, name, with_sheet=True)), info))
+        return out
+    if sheet and sheet not in names:
+        raise InputError(str(excel.missing_sheet(name, sheet, names)))
+    one = prepared.sheets[names.index(sheet) if sheet else 0]
+    info = SourceFile(name, prepared.bytes, prepared.sha256, XML_ENCODING, one.rows)
+    return [((name, _xml_frame(one, name, with_sheet=False)), info)]
 
 
 def _schema_text(schema: pl.Schema) -> str:

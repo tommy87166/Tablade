@@ -102,14 +102,19 @@
 | `text_lines` | 爛格式 CSV / TXT 報表：每一個實體行原封不動讀進來 | `__source_file`, `__line_no`, `line` |
 | `zip_lines` | zip 裡的文字檔，和 `text_lines` 一樣逐行讀（不用先解壓縮）：`files` 是 zip 的清單，`members` 是 zip 裡要讀的檔（§5.4） | `__source_file`（「zip 的路徑/zip 裡的路徑」）, `__line_no`, `line` |
 | `csv` | 乾淨的 CSV，交給 Polars 解析 | `__source_file`, `__line_no`, 各欄 |
-| `excel` | xlsx / xlsm / xlsb / xls / ods，指定工作表（`sheet`，空白是第一個工作表，`*` 是全部工作表） | `__source_file`, `__line_no`, `A`, `B`, `C`…（全部工作表時多一個 `__sheet`） |
+| `excel` | xlsx / xlsm / xlsb / xls / ods，以及系統匯出的 XML 試算表（副檔名常是 .xls 或 .xml；看內容判斷），指定工作表（`sheet`，空白是第一個工作表，`*` 是全部工作表） | `__source_file`, `__line_no`, `A`, `B`, `C`…（全部工作表時多一個 `__sheet`） |
 | `parquet` | Parquet 檔：欄位與型別照檔案（不是全部文字）；檔案自己帶的 `__` 開頭欄位改名成「原始…」的一般欄保留（`__line_no` → 原始行號） | `__source_file`（檔名）, `__line_no`（第幾列）, 各欄 |
 | `stages` | 讀前面階段的結果（`"stages": ["階段A", …]`）；每個來源檔各自是一個來源，名稱是「@階段／檔名」（同一個名稱算同一個來源） | `__stage`, 上游的系統欄位（`__source_file`、`__line_no` 保留上游的，警告一路指回原始檔）, 各欄 |
 
 - `text_lines` 是爛檔的預設模式。**不要讓解析器自動略過空行或猜測格式**，否則行號會跟原始檔對不起來。
 - `__line_no` 從 1 起算，對應原始檔的實體行號（Excel 則對應工作表列號）。
 - `excel`（`ingest/excel.py`，用 fastexcel）：**不把第一列當標題**，每一列都是資料，欄名是 Excel 的欄名 A、B、C…；上面的標題、說明列跟文字檔一樣用「移除前 N 列」「把第一列作為欄位標題」處理。每一格都讀成文字（數字是儲存格裡的值，不套用顯示格式：顯示成 `1,234.50` 的格子讀成 `1234.5`、`12%` 讀成 `0.12`；沒有時間的日期寫成 `2026-01-05`）。空白的列也保留（含最上面的，`skip_rows=0`），所以行號就是 Excel 的列號。Excel 檔不能串流讀：整張工作表會讀進記憶體（Excel 本身最多約 104 萬列）。不需要 pyarrow（`ExcelSheet.to_polars()`）。
-- Excel 檔用文字的讀取方式會直接報錯，提示改選「Excel 工作表」。
+- **看內容決定怎麼讀，不看副檔名**（`excel.file_kind()`，讀開頭 64 KB；完整的判斷流程見 docs/xml-spreadsheet-plan.md）：
+  - 開頭是 `D0 CF 11 E0`（舊式 xls，或有設密碼的 xlsx）、`PK`（xlsx／xlsm／xlsb／ods）：fastexcel。副檔名和內容對不上時（例如其實是 xlsx、副檔名是 .xls）把內容交給 fastexcel 依內容判斷（多佔一份檔案大小的記憶體）。
+  - 第一個字是 `<`、有 `urn:schemas-microsoft-com:office:spreadsheet`：**XML 試算表**（SpreadsheetML 2003，有些系統「匯出 Excel」產生的 .xls 其實是這種），走下面的串流讀法。
+  - 其他（網頁表格、文字檔、一般的 XML、空的檔）：錯誤訊息說明它其實是什麼、該怎麼辦。
+- **XML 試算表**（`ingest/xml_sheet.py`）：用 Python 內建的 expat 一邊解析一邊寫成暫存的 Parquet（§5.4），幾 GB 的檔也只用固定的記憶體。欄位和 xlsx 一樣；`ss:Index` 跳過的列補成空白列（列號和 Excel 一樣）、最後的空白列不算；合併格的值在左上那一格；註解（`<Comment>`）不讀。數字照原文（只去掉多餘的 0、正號與科學記號，不經過浮點數），日期、布林值、錯誤值的寫法和讀 xlsx 一樣。有 DOCTYPE、實體宣告的檔不讀。欄名照 Excel 的欄名（讀 xlsx 時 A 欄全空會整個往左移，是 fastexcel 的行為）。
+- 文字的讀取方式遇到 Excel 的副檔名也看內容：內容是 Excel 讀得了的（上面的前兩種）就報錯，提示改選「Excel 工作表」；副檔名是 .xls、內容其實是文字的檔照樣讀，一般的 `.xml` 也可以逐行讀取。
 - **全部工作表**：工作表寫 `*`（Excel 的工作表名稱不能有 `*`，不會撞名）就讀每個檔的每一個工作表。每個工作表各自是一個來源（part 名稱是「檔名［工作表］」）：「移除前 N 列」「把第一列作為欄位標題」「向下填滿」這類分檔的步驟對每個工作表各自套用，「合併來源檔」的順序清單也列出每個工作表。多一個系統欄位 `__sheet`（排在 `__source_file` 後面）記工作表名稱；`__source_file` 仍是檔名。警告、點警告跳到那一列、manifest 的輸入檔與警告都帶工作表。「合併來源檔」之後不再分工作表（`__sheet` 改成空值）。
 - **讀前面階段的結果**（`stages`）：上游還沒合併的話，這個階段照樣每個原始來源檔分別處理。`__stage` 記這一列是從哪個階段讀進來的
   （直接讀到的那個；再被下一個階段讀時改成新的），同一個檔在兩個階段各自處理後再附加也分得出來。
@@ -170,6 +175,7 @@
 | CSV（`csv`） | UTF-8 | 不用 | 不寫 | `scan_csv(原檔)`，第 1 行是標題 |
 | CSV | 其他編碼，或有單獨的 `\r` 換行 | 要 | **一整份 UTF-8 的 `.txt`**（約原檔的 1～1.5 倍） | `scan_csv(.txt)` |
 | Excel（`excel`） | — | 不轉碼 | 不寫（fastexcel 整張工作表讀進記憶體） | 每個工作表一個來源 |
+| Excel（`excel`），XML 試算表 | UTF-8、UTF-16 | 不轉碼 | **每個工作表一串 zstd 壓縮的 Parquet**（`__line_no`、`A`、`B`…） | 每個工作表 `scan_parquet(這些檔)`，一個工作表一個來源 |
 | Parquet（`parquet`） | — | 不轉碼 | 不寫 | `scan_parquet(原檔)` |
 | 讀前面階段（`stages`） | — | 不讀檔 | 看前面的階段：記憶體，或串流時的暫存 Parquet（§8） | 前面階段的結果 |
 | zip 裡的文字檔（`zip_lines`） | cp950、Big5-HKSCS 等其他編碼 | 要 | 一段一段 zstd 壓縮的 Parquet | `scan_parquet(這些段)` |
@@ -589,7 +595,7 @@ tablade/
 │   ├── usage.py / desktop.py     # 記憶體與暫存資料夾用量；開啟本機資料夾
 │   ├── update.py / selfupdate.py # 查最新版號、下載新版（唯一的對外連線）；驗章、換檔（§11）
 │   ├── recipe/                   # schema.py（pydantic、RECIPE_VERSION）、validator.py（只用標準函式庫）、spec.py、recipe-schema.lock.json
-│   ├── ingest/                   # encoding、text_lines、csv_reader、excel、sources（glob、轉碼、讀取、對齊欄位）、transcode（平行轉碼）
+│   ├── ingest/                   # encoding、text_lines、csv_reader、excel、xml_sheet（XML 試算表）、sources（glob、轉碼、讀取、對齊欄位）、transcode（平行轉碼）
 │   ├── engine/                   # run.py（依序套用步驟、警告、寫出 Parquet / CSV）、progress.py（串流的進度）、check.py（驗證＋試跑）
 │   ├── steps/                    # base.py、registry.py，每類步驟一個模組；__init__.py 的匯入順序就是顯示順序
 │   └── export/                   # outputs.py（輸出位置與檔名檢查）、manifest.py（處理紀錄）、parquet.py

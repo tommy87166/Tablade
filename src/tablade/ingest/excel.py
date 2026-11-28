@@ -6,12 +6,16 @@
   沒有時間的日期寫成 2026-01-05，有時間的是 2026-01-05 13:45:00。
 - 空白的列也保留（含最上面的），所以 ``__line_no`` 就是 Excel 的列號。
 - Excel 檔不能串流讀：整張工作表會讀進記憶體（Excel 本身最多約 104 萬列）。
+  例外是 XML 試算表（``xml_sheet.py``）：一邊解析一邊寫成暫存的 Parquet（``sources.prepare_xml_sheet``）。
+- **看內容決定怎麼讀，不看副檔名**（``file_kind``）：副檔名和內容對不上（例如其實是 xlsx、副檔名是 .xls）時
+  把內容交給 fastexcel 依內容判斷。
 - 工作表寫 ``*`` 代表全部工作表（Excel 的工作表名稱不能有 ``*``）：每個工作表各自是一個來源，
   多一個系統欄位 ``__sheet`` 記工作表名稱。
 """
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 from pathlib import Path
 
@@ -19,7 +23,8 @@ import polars as pl
 
 from ..i18n import t
 
-EXCEL_SUFFIXES = (".xlsx", ".xlsm", ".xlsb", ".xls", ".ods")
+EXCEL_SUFFIXES = (".xlsx", ".xlsm", ".xlsb", ".xls", ".ods", ".xml")
+"""檔案對話框的篩選、工作表選單看的副檔名（``.xml`` 是 XML 試算表）。實際怎麼讀看內容（``file_kind``）。"""
 SOURCE_FILE, LINE_NO, SHEET = "__source_file", "__line_no", "__sheet"
 ALL_SHEETS = "*"
 """工作表寫這個代表全部工作表。"""
@@ -34,6 +39,115 @@ def is_excel(path: Path) -> bool:
     return path.suffix.lower() in EXCEL_SUFFIXES
 
 
+OLE, ZIP, XML_SHEET, XML, HTML, TEXT, EMPTY, UNKNOWN = (
+    "ole",
+    "zip",
+    "xml_sheet",
+    "xml",
+    "html",
+    "text",
+    "empty",
+    "unknown",
+)
+WORKBOOK_KINDS = (OLE, ZIP, XML_SHEET)
+"""這些內容是 Excel 讀得了的檔；文字讀法遇到時提示改選「Excel 工作表」。"""
+SNIFF_BYTES = 64 << 10
+_MATCHING = {OLE: (".xls",), ZIP: (".xlsx", ".xlsm", ".xlsb", ".ods")}
+"""內容和副檔名對得上：fastexcel 看副檔名開檔，對不上時改成把內容交給它。"""
+
+
+def sniff(head: bytes) -> str:
+    """看檔案開頭判斷是什麼（docs/xml-spreadsheet-plan.md 的判斷流程）。"""
+    if not head:
+        return EMPTY
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return OLE
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return ZIP
+    if head.startswith(b"MIME-Version:"):  # Excel 的「單一檔案網頁」
+        return HTML
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = head[2 : len(head) - len(head) % 2].decode(
+            "utf-16-le" if head[0] == 0xFF else "utf-16-be", errors="replace"
+        )
+    else:
+        text = head.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="replace")
+    stripped = text.lstrip()
+    if stripped.startswith("<"):
+        if "urn:schemas-microsoft-com:office:spreadsheet" in text:
+            return XML_SHEET
+        low = stripped[:4096].lower()
+        if "<html" in low or "<table" in low or low.startswith("<!doctype html"):
+            return HTML
+        return XML
+    return TEXT if _is_text(head) else UNKNOWN
+
+
+def _is_text(head: bytes) -> bool:
+    """解得出文字（UTF-8、UTF-16、cp950；最後一個字可能被切到）而且沒有 NUL。"""
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    if b"\x00" in head:
+        return False
+    for encoding in ("utf-8", "cp950"):
+        try:
+            codecs.getincrementaldecoder(encoding)().decode(head, final=False)
+            return True
+        except UnicodeDecodeError:
+            continue
+    return False
+
+
+def file_kind(path: Path) -> str:
+    with path.open("rb") as f:
+        return sniff(f.read(SNIFF_BYTES))
+
+
+def kind_error(kind: str, name: str) -> ExcelError:
+    """讀不了的內容：說明它其實是什麼。"""
+    if kind == EMPTY:
+        return ExcelError(t(f"「{name}」是空的檔", f'"{name}" is empty'))
+    if kind == HTML:
+        return ExcelError(
+            t(
+                f"「{name}」其實是網頁（HTML）表格，不是 Excel 檔：請用 Excel 開啟後另存成 .xlsx",
+                f'"{name}" is actually a web page (HTML) table, not an Excel file: '
+                "open it in Excel and save it as .xlsx",
+            )
+        )
+    if kind == TEXT:
+        return ExcelError(
+            t(
+                f"「{name}」其實是文字檔，不是 Excel 檔：讀取方式請改選「CSV」或「逐行讀取」",
+                f'"{name}" is actually a text file, not an Excel file: '
+                'set "Read as" to "CSV" or "Text lines"',
+            )
+        )
+    if kind == XML:
+        return ExcelError(
+            t(
+                f"「{name}」是 XML，但不是 Excel 的 XML 試算表",
+                f'"{name}" is XML, but not an Excel XML Spreadsheet',
+            )
+        )
+    return ExcelError(
+        t(f"「{name}」不是讀得了的 Excel 檔", f'"{name}" is not a readable Excel file')
+    )
+
+
+def missing_sheet(name: str, sheet: str, names: list[str]) -> ExcelError:
+    return ExcelError(
+        t(
+            f"「{name}」沒有工作表「{sheet}」（有：{'、'.join(names)}）",
+            f'"{name}" has no sheet "{sheet}" (sheets: {", ".join(names)})',
+        )
+    )
+
+
+def no_sheets(name: str) -> ExcelError:
+    return ExcelError(t(f"「{name}」沒有任何工作表", f'"{name}" has no sheets'))
+
+
 def column_letter(index: int) -> str:
     """0 → A、25 → Z、26 → AA（Excel 的欄名）。"""
     letters, n = "", index + 1
@@ -43,36 +157,62 @@ def column_letter(index: int) -> str:
     return letters
 
 
-def _reader(path: Path, name: str):
+def _reader(path: Path, name: str, kind: str | None = None):
+    """fastexcel 開檔（xlsx、xls、ods…）。XML 試算表不經過這裡（``xml_sheet.py``）。"""
     import fastexcel
 
+    kind = kind or file_kind(path)
+    if kind not in (OLE, ZIP):
+        raise kind_error(kind, name)
+    # 副檔名和內容對不上：把內容交給 fastexcel，讓它看內容判斷格式（多佔一份檔案大小的記憶體）
+    source = path if path.suffix.lower() in _MATCHING[kind] else path.read_bytes()
     try:
-        return fastexcel.read_excel(path)
+        return fastexcel.read_excel(source)
     except fastexcel.FastExcelError as err:
+        detail = str(err).splitlines()[0] if str(err) else ""
+        hint = (
+            t(
+                "。如果檔案有設密碼，先在 Excel 取消密碼",
+                ". If it has a password, remove it in Excel first",
+            )
+            if kind == OLE
+            else ""
+        )
         raise ExcelError(
             t(
-                f"「{name}」不是讀得了的 Excel 檔：{err}",
-                f'"{name}" is not a readable Excel file: {err}',
+                f"「{name}」不是讀得了的 Excel 檔（{detail}）{hint}",
+                f'"{name}" is not a readable Excel file ({detail}){hint}',
             )
         ) from None
 
 
 def sheet_names(path: Path) -> list[str]:
-    return list(_reader(path, path.name).sheet_names)
+    kind = file_kind(path)
+    if kind == XML_SHEET:
+        return _xml_names(path)
+    return list(_reader(path, path.name, kind).sheet_names)
+
+
+def _xml_names(path: Path) -> list[str]:
+    """XML 試算表的工作表名稱；讀不了、沒有工作表時丟出 ExcelError。"""
+    from . import xml_sheet
+
+    try:
+        names = xml_sheet.sheet_names(path)
+    except xml_sheet.XmlSheetError as err:
+        raise ExcelError(str(err)) from None
+    if not names:
+        raise no_sheets(path.name)
+    return names
 
 
 def _sheet(path: Path, sheet: str, name: str, n_rows: int | None = None):
     reader = _reader(path, name)
     names = list(reader.sheet_names)
     if sheet and sheet not in names:
-        raise ExcelError(
-            t(
-                f"「{name}」沒有工作表「{sheet}」（有：{'、'.join(names)}）",
-                f'"{name}" has no sheet "{sheet}" (sheets: {", ".join(names)})',
-            )
-        )
+        raise missing_sheet(name, sheet, names)
     if not names:
-        raise ExcelError(t(f"「{name}」沒有任何工作表", f'"{name}" has no sheets'))
+        raise no_sheets(name)
     # header_row=None：每一列都是資料；skip_rows=0：連最上面的空白列也保留，列號才對得上
     return reader.load_sheet(
         sheet or 0, header_row=None, dtypes="string", skip_rows=0, n_rows=n_rows
@@ -110,6 +250,17 @@ def read_sheet(path: Path, sheet: str, name: str, with_sheet: bool = False) -> p
 
 def peek_columns(path: Path, sheet: str) -> list[str]:
     """工作表有幾欄（A、B、C…），不讀整張表；全部工作表時取最寬的那一張。"""
+    if file_kind(path) == XML_SHEET:
+        from . import xml_sheet
+
+        names = _xml_names(path)
+        if sheet == ALL_SHEETS:
+            targets = names
+        else:
+            targets = [sheet or names[0]]
+            if targets[0] not in names:
+                raise missing_sheet(path.name, sheet, names)
+        return [column_letter(i) for i in range(xml_sheet.peek_width(path, targets))]
     sheets = sheet_names(path) if sheet == ALL_SHEETS else [sheet]
     width = max((_sheet(path, s, path.name, n_rows=1).width for s in sheets), default=0)
     return [column_letter(i) for i in range(width)]

@@ -30,6 +30,24 @@ const encodings = () => ({
   big5hkscs: 'Big5-HKSCS',
 })
 
+/** 已載入的檔案的「編碼」欄：XML 試算表（看內容判斷，讀成暫存的 Parquet）寫成看得懂的名稱（面板窄，寫短一點） */
+function encodingLabel(encoding: string) {
+  return encoding === 'excel-xml' ? tr('XML 試算表', 'XML Spreadsheet') : encoding
+}
+
+/** 滑鼠移上去的說明：這個檔走了哪一條讀法 */
+function encodingTitle(encoding: string) {
+  return encoding === 'excel-xml'
+    ? tr(
+        'XML 試算表（串流讀取）：內容是 XML 的 Excel 檔，一邊解析一邊寫成暫存檔',
+        'XML Spreadsheet (streamed): an Excel file whose content is XML, parsed into temporary files as it is read',
+      )
+    : undefined
+}
+
+/** Excel、Parquet 算「列」，文字檔算「行」 */
+const countsRows = (encoding: string) => encoding === 'excel' || encoding === 'excel-xml' || encoding === 'parquet'
+
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
@@ -470,10 +488,10 @@ export function InputPanel({ state, onAddFiles, onAddEntry, onRemove, onInput }:
                   {f.path}
                   {f.sheet ? <span className="text-muted-foreground">{tr(`［${f.sheet}］`, ` [${f.sheet}]`)}</span> : null}
                 </span>
-                <span className="shrink-0 text-muted-foreground tabular-nums">
+                <span className="shrink-0 text-muted-foreground tabular-nums" title={encodingTitle(f.encoding)}>
                   {tr(
-                    `${f.encoding}・${f.rows.toLocaleString()} ${f.encoding === 'excel' || f.encoding === 'parquet' ? '列' : '行'}・${formatBytes(f.bytes)}`,
-                    `${f.encoding} · ${f.encoding === 'excel' || f.encoding === 'parquet' ? plural(f.rows, 'row', 'rows') : plural(f.rows, 'line', 'lines')} · ${formatBytes(f.bytes)}`,
+                    `${encodingLabel(f.encoding)}・${f.rows.toLocaleString()} ${countsRows(f.encoding) ? '列' : '行'}・${formatBytes(f.bytes)}`,
+                    `${encodingLabel(f.encoding)} · ${countsRows(f.encoding) ? plural(f.rows, 'row', 'rows') : plural(f.rows, 'line', 'lines')} · ${formatBytes(f.bytes)}`,
                   )}
                 </span>
               </li>
