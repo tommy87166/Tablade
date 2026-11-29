@@ -24,7 +24,7 @@ from tablade.steps.base import Step
 
 from .validator import check_version, link_issues
 
-RECIPE_VERSION = "1.3"
+RECIPE_VERSION = "1.4"
 """recipe 格式（也是 AI skill）的版本號：MAJOR.MINOR（DESIGN.md §17.6）。"""
 
 READERS: dict[str, dict[str, Any]] = {
@@ -69,6 +69,10 @@ def line_breaks_only_for_lines() -> str:
     )
 
 
+SheetPattern = Annotated[str, Field(min_length=1)]
+"""工作表清單的一項：名稱或萬用字元（不能是空字串；空白的「第一個工作表」請寫成 ``""``）。"""
+
+
 class Input(_Model):
     files: list[NonEmptyPath] = Field(
         default_factory=list,
@@ -99,7 +103,11 @@ class Input(_Model):
             "名稱是「zip 的路徑/zip 裡的路徑」"
         ),
     )
-    encoding: Literal[SUPPORTED] = Field(default="auto", title="編碼", description="Excel 不用設")  # type: ignore[valid-type]
+    encoding: Literal[SUPPORTED] = Field(
+        default="auto",
+        title="編碼",
+        description="Excel 不用設。auto 依序試 UTF-8、cp950；gb18030 是簡體中文（含 GBK、GB2312），自動偵測不會選它，要自己選",
+    )  # type: ignore[valid-type]
     decode_errors: Literal["error", "replace"] = Field(
         default="error",
         title="解不開的字",
@@ -121,12 +129,15 @@ class Input(_Model):
         ),
         json_schema_extra={"ui_labels": {"any": "都算換行", "crlf": "只認 CRLF"}},
     )
-    sheet: str = Field(
+    sheet: str | Annotated[list[SheetPattern], Field(min_length=1)] = Field(
         default="",
         title="工作表",
         description=(
-            "Excel 用：工作表名稱，空白代表第一個工作表，* 代表全部工作表"
-            "（每個工作表各自處理，系統欄位 __sheet 記工作表名稱）。欄名是 A、B、C…，行號是 Excel 的列號"
+            "Excel 用：空白代表第一個工作表；工作表名稱；萬用字元（* ? [ ]，例如 明細*，* 代表全部工作表）；"
+            '或好幾項的清單（例如 ["明細*", "退貨"]，每項是名稱或萬用字元）。名稱與萬用字元都不分大小寫，'
+            "名稱完全一樣的優先；依檔案裡工作表的順序讀，同一張只讀一次。用萬用字元或清單時每張工作表各自處理，"
+            "系統欄位 __sheet 記工作表名稱。某個檔沒有符合的工作表時略過那個檔，並產生警告（處理紀錄記下）。"
+            "欄名是 A、B、C…，行號是 Excel 的列號"
         ),
     )
     stages: list[StageName] = Field(
@@ -139,6 +150,18 @@ class Input(_Model):
         ),
         json_schema_extra={"ui": "stages"},
     )
+
+    @model_validator(mode="after")
+    def _sheets_not_repeated(self) -> Input:
+        if isinstance(self.sheet, list):
+            seen: set[str] = set()
+            for item in self.sheet:
+                if item.casefold() in seen:
+                    raise ValueError(
+                        t(f"工作表「{item}」重複", f'Sheet "{item}" is listed more than once')
+                    )
+                seen.add(item.casefold())
+        return self
 
     @model_validator(mode="after")
     def _members_only_for_zip(self) -> Input:

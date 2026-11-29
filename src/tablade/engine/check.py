@@ -61,20 +61,31 @@ def _peek_stages(
         encoding = source.get("encoding", "auto")
         if encoding not in SUPPORTED:
             continue  # 編碼寫錯由驗證器報（不要再多一則 Python 的 LookupError 原文）
+        sheet = source.get("sheet", "")
+        if not (
+            isinstance(sheet, str)
+            or (isinstance(sheet, list) and all(isinstance(x, str) for x in sheet))
+        ):
+            sheet = ""  # 寫法錯誤由驗證器報
+        notes: list[str] = []
         try:
             found = peek_columns(
                 files,
                 source.get("reader", "text_lines"),
                 encoding,
                 base_dir,
-                source.get("sheet", "") if isinstance(source.get("sheet"), str) else "",
+                sheet,
                 members=source.get("members", "") if isinstance(source.get("members"), str) else "",
                 quick=quick,
+                notes=notes,
             )
         except (InputError, DecodeError, LookupError) as err:
             path = f"stages[{si}].input.files"
             extra.append(_issue(path, str(err), "error" if dry_run else "warning"))
             continue
+        finally:
+            # 沒有符合的工作表：讀檔時略過那個檔，不是錯誤
+            extra += [_issue(f"stages[{si}].input.sheet", note, "warning") for note in notes]
         if isinstance(stage.get("name"), str) and found is not None:
             columns[stage["name"]] = found
     return columns, extra

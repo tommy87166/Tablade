@@ -66,8 +66,10 @@ def test_reader_errors_are_in_english(tmp_path):
     write_excel_export(tmp_path / "明細.xlsx")
     with pytest.raises(InputError, match=r'is an Excel file: set "Read as" to "Excel sheet"$'):
         sources.scan_parts(["明細.xlsx"], "csv", "auto", tmp_path)
-    with pytest.raises(InputError, match=r'sheet "沒有" \(sheets: '):
-        sources.scan_parts(["明細.xlsx"], "excel", "auto", tmp_path, sheet="沒有")
+    files = sources.scan_parts(["明細.xlsx"], "excel", "auto", tmp_path, sheet="沒有")[1]
+    assert sources.file_warnings(files[0]) == [
+        'No file has a sheet matching "沒有", so nothing was read ("明細.xlsx" has: 明細, 說明)'
+    ]
     (tmp_path / "壞.xlsx").write_bytes(b"PK\x03\x04" + bytes(100))
     with pytest.raises(excel.ExcelError, match=r"is not a readable Excel file \("):
         excel.sheet_names(tmp_path / "壞.xlsx")

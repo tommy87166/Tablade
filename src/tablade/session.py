@@ -52,7 +52,7 @@ from .engine.run import (
 from .export.outputs import OutputError, default_output_name, log_dir, plan_outputs, resolve_outputs
 from .i18n import LANGS, localize_schema, plural, set_lang, t
 from .ingest.encoding import DecodeError
-from .ingest.excel import XML_SHEET, ExcelError, file_kind, is_excel, sheet_names
+from .ingest.excel import XML_SHEET, ExcelError, file_kind, is_excel, select_sheets, sheet_names
 from .ingest.sources import (
     InputError,
     Progress,
@@ -118,6 +118,21 @@ def old_format() -> str:
         "這是舊的 Recipe 寫法（最外層的 inputs / steps），請改成 stages",
         "This Recipe uses the old format (top-level inputs / steps); change it to stages",
     )
+
+
+def _sheet_value(value: Any) -> str | list[str]:
+    """畫面送來的工作表：字串，或字串清單（去掉空白的項目、大小寫不分的重複；清單是空的就是第一個工作表）。"""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise SessionError(t("工作表要是文字或文字的清單", "Sheet must be text or a list of text"))
+    seen: set[str] = set()
+    items = []
+    for item in value:
+        if item.strip() and item.casefold() not in seen:
+            seen.add(item.casefold())
+            items.append(item)
+    return items or ""
 
 
 class SessionError(ValueError):
@@ -897,10 +912,13 @@ class Session:
                         "The first stage can only read files (there are no earlier stages)",
                     )
                 )
+            sheet = _sheet_value(values["sheet"]) if "sheet" in values else None
             self._change()
-            for key in ("reader", "encoding", "decode_errors", "line_breaks", "sheet", "members"):
+            for key in ("reader", "encoding", "decode_errors", "line_breaks", "members"):
                 if key in values:
                     self.input[key] = values[key]
+            if sheet is not None:
+                self.input["sheet"] = sheet
             if "stages" in values:
                 self.input["stages"] = list(dict.fromkeys(picked))
 
@@ -1171,6 +1189,14 @@ class Session:
                 except (OSError, ExcelError):
                     return [], False
         return [], False
+
+    def _sheets_state(self) -> dict[str, Any]:
+        """「工作表」選單：第一個 Excel 檔的工作表、還不知道（XML 試算表還沒掃描）、目前的寫法符合哪幾張。"""
+        names, pending = self._sheet_names()
+        matches = None
+        if names and not pending:
+            matches = select_sheets(names, self.input.get("sheet", ""))
+        return {"sheets": names, "sheets_pending": pending, "sheet_matches": matches}
 
     def _forget_keys(self) -> None:
         """一次呼叫結束：忘掉這次記住的檔案指紋（下一次呼叫重新檢查檔案有沒有變）。"""
@@ -1829,7 +1855,7 @@ class Session:
                 },
                 "input": {
                     **{k: v for k, v in self.input.items()},
-                    **dict(zip(("sheets", "sheets_pending"), self._sheet_names(), strict=True)),
+                    **self._sheets_state(),
                     "entries": entries,
                     "earlier": [st["name"] for st in self.stages[: self.current]],
                     "can_load": any(

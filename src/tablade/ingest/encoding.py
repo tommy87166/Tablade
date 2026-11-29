@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from ..i18n import t
 
 AUTO_ORDER = ("utf-8-sig", "cp950")
-SUPPORTED = ("auto", "utf-8", "utf-8-sig", "cp950", "big5hkscs")
+SUPPORTED = ("auto", "utf-8", "utf-8-sig", "cp950", "big5hkscs", "gb18030")
+"""``gb18030``：簡體中文（含 GBK、GB2312）。只能手動選：簡體的檔用 cp950 多半也解得開（變成亂碼），
+自動偵測分不出來（docs/sheet-select-gb18030-plan.md 第二部分）。"""
 
 
 class DecodeError(ValueError):

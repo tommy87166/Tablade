@@ -89,7 +89,7 @@ Five needs drove this tool:
 | Engine | [Polars](https://pola.rs/) 2.x (Python API) | Each step compiles to a LazyFrame operation; the preview reads inputs of up to 200,000 lines in full and beyond that samples the beginning and end of each file (at most the first 100,000 + last 1,000 lines, all files together within a budget set by this computer's memory); export streams to Parquet or CSV. |
 | Window | [pywebview](https://pywebview.flowrl.com/) 6 | Native window (WebView2 on Windows, WKWebView on macOS). JS calls Python directly — **no HTTP server, no open port**. |
 | Front end | React 19 + TypeScript + Vite, [shadcn/ui](https://ui.shadcn.com/) (Radix + Tailwind CSS v4) | Built into **one self-contained HTML file** (~700 KB, ~200 KB gzipped) that Python loads as a string. |
-| Encoding | Python codecs | Auto-detects `utf-8-sig` → `cp950`; reports the first undecodable byte and line, or (line-by-line readers only) replaces undecodable characters with `�` and warns. |
+| Encoding | Python codecs | Auto-detects `utf-8-sig` → `cp950`; choose `gb18030` manually for Simplified Chinese (GBK, GB2312); reports the first undecodable byte and line, or (line-by-line readers only) replaces undecodable characters with `�` and warns. |
 | Excel | [fastexcel](https://github.com/ToucanToco/fastexcel) (calamine) | Fast, read-only XLSX / XLS. XML Spreadsheets (SpreadsheetML 2003) are streamed with Python's built-in expat. |
 | Recipe | pydantic v2 | Validates recipe JSON. |
 | Packaging | PyInstaller 6 + uv | `onefile` and `onedir` builds from one lock file. |
@@ -100,7 +100,7 @@ Five needs drove this tool:
 |---|---|---|---|
 | `csv` | Clean CSV | all columns as text | ✅ M0 (system columns in M1) |
 | `text_lines` | Messy CSV / TXT reports — every physical line kept verbatim | `__source_file`, `__line_no`, `line` | M1 |
-| `excel` | XLSX / XLSM / XLS / ODS, and XML Spreadsheets that some systems export as `.xls` (the format is detected from the content, not the extension; XML Spreadsheets are streamed, so large exports stay in fixed memory; other Excel files are read in a separate process and staged to disk, so reading many large files doesn't keep growing the app), one sheet or `*` for every sheet of every file — every row is data (no header row), every cell read as text | `__source_file`, `__line_no` (the Excel row number), `A`, `B`, `C`…; with `*` also `__sheet` (each sheet is processed as its own source) | ✅ M4 |
+| `excel` | XLSX / XLSM / XLS / ODS, and XML Spreadsheets that some systems export as `.xls` (the format is detected from the content, not the extension; XML Spreadsheets are streamed, so large exports stay in fixed memory; other Excel files are read in a separate process and staged to disk, so reading many large files doesn't keep growing the app), sheets by name, wildcard (e.g. `Detail*`; `*` for every sheet) or a list of several, case-insensitive, files without a matching sheet are skipped with a warning — every row is data (no header row), every cell read as text | `__source_file`, `__line_no` (the Excel row number), `A`, `B`, `C`…; with a wildcard or list also `__sheet` (each sheet is processed as its own source) | ✅ M4 |
 | `parquet` | Parquet files — columns and types as stored; the file's own `__` columns are kept as ordinary columns renamed to 原始… | `__source_file` (file name), `__line_no` (row number), all columns | ✅ M5 |
 | `stages` | The results of earlier stages — each source stays its own source (named `@stage／file`); append them with *Combine source files* | `__stage`, the upstream system columns (warnings still point at the original lines), all columns | ✅ M5 |
 
@@ -288,7 +288,7 @@ Command line:
 tablade                              # open the window
 tablade selftest [--out result.json] # self-test with generated data (exit code 0 = pass)
 tablade gui --smoke                  # open the window, self-test, close
-tablade convert in.csv out.parquet [--encoding auto|utf-8|utf-8-sig|cp950|big5hkscs]
+tablade convert in.csv out.parquet [--encoding auto|utf-8|utf-8-sig|cp950|big5hkscs|gb18030]
 tablade run recipe.json [--out-dir DIR] [--json]  # run a recipe: outputs go to output/, manifests to log/ (default: the recipe's folder); print row counts per step
 tablade validate recipe.json [--run] [--json]    # check a recipe (--run: dry-run on the real data)
 tablade schema [--out spec.json]                 # step catalog + recipe JSON Schema

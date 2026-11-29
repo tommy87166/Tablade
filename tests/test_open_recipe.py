@@ -103,7 +103,9 @@ def test_cheap_problems_are_still_reported_when_opening(tmp_path, fresh, monkeyp
         return [i["error"] for i in Session().load_recipe(_recipe(tmp_path, files, sheet))]
 
     assert any("找不到檔案「沒有.xlsx」" in e for e in errors(["沒有.xlsx"]))
-    assert any("沒有工作表「其他」（有：明細、說明）" in e for e in errors(["a.xlsx"], "其他"))
+    assert any(
+        "沒有符合「其他」的工作表，略過（有：明細、說明）" in e for e in errors(["a.xlsx"], "其他")
+    )
     assert any("其實是文字檔，不是 Excel 檔" in e for e in errors(["假的.xlsx"]))
     assert errors(["a.xlsx"], "*") == [] and errors(["a.xlsx"], "") == []
 
@@ -132,7 +134,7 @@ def test_full_checks_still_read_workbooks(tmp_path, fresh):
         assert any("K" in i["error"] for i in both), name
     # XML 試算表沒有這張工作表：完整檢查時照樣報
     recipe = _recipe(tmp_path, ["b.xls"], sheet="其他")
-    assert any("沒有工作表「其他」" in i["error"] for i in check_recipe_file(recipe).issues)
+    assert any("沒有符合「其他」的工作表" in i["error"] for i in check_recipe_file(recipe).issues)
 
 
 def test_error_report_still_checks_columns(tmp_path, fresh):

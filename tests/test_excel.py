@@ -18,7 +18,7 @@ from tablade.fixtures import (
     write_xml_spreadsheet,
 )
 from tablade.ingest import excel
-from tablade.ingest.sources import InputError, peek_columns, scan_parts
+from tablade.ingest.sources import InputError, file_warnings, peek_columns, scan_parts
 from tablade.recipe.schema import parse_recipe
 from tablade.session import Session
 
@@ -50,7 +50,7 @@ def test_read_sheet_keeps_row_numbers_and_reads_text(tmp_path):
         "只有一格"
     ]
     assert excel.sheet_names(path) == ["表一", "表二"]
-    assert excel.peek_columns(path, "") == ["A", "B", "C", "D", "E"]
+    assert peek_columns([path.name], "excel", "auto", path.parent) == ["A", "B", "C", "D", "E"]
 
 
 def test_column_letters():
@@ -67,8 +67,12 @@ def test_column_letters():
 
 def test_excel_errors(tmp_path):
     path = write_excel_export(tmp_path / "x.xlsx")
-    with pytest.raises(InputError, match="沒有工作表「沒有」（有：明細、說明）"):
-        scan_parts(["x.xlsx"], "excel", "auto", tmp_path, sheet="沒有")
+    # 沒有這張工作表：略過這個檔、加一則警告（docs/sheet-select-gb18030-plan.md）
+    parts, files = scan_parts(["x.xlsx"], "excel", "auto", tmp_path, sheet="沒有")
+    assert parts[0][1].collect().height == 0 and files[0].rows == 0
+    assert file_warnings(files[0]) == [
+        "每個檔都沒有符合「沒有」的工作表，什麼都沒讀到（「x.xlsx」有：明細、說明）"
+    ]
     (tmp_path / "fake.xlsx").write_text("不是 Excel", encoding="utf-8")
     with pytest.raises(InputError, match="其實是文字檔，不是 Excel 檔"):
         scan_parts(["fake.xlsx"], "excel", "auto", tmp_path)
@@ -279,7 +283,7 @@ def test_xls_and_ods_read_like_xlsx(tmp_path, writer):
     xlsx = write_xlsx(tmp_path / "a.xlsx", FORMATS)
     other = writer(tmp_path / f"a.{writer.__name__.removeprefix('write_')}", FORMATS)
     assert excel.sheet_names(other) == ["明細", "說明"]
-    assert excel.peek_columns(other, "*") == ["A", "B", "C", "D", "E"]
+    assert peek_columns([other.name], "excel", "auto", tmp_path, "*") == ["A", "B", "C", "D", "E"]
     for sheet in ("明細", "說明"):
         expected = excel.read_sheet(xlsx, sheet, "x")
         assert excel.read_sheet(other, sheet, "x").equals(expected)

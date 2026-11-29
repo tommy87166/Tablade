@@ -60,7 +60,7 @@ SYSTEM_COLUMNS = (
     "__orig_stage",
 )
 """所有的系統欄位。每個階段實際有哪些，依讀取方式與步驟而定（``_semantic``）：
-一律有 __source_file、__line_no；讀 Excel 全部工作表（sheet 是 ``*``）多 __sheet；
+一律有 __source_file、__line_no；讀好幾張 Excel 工作表（sheet 是 ``*``、萬用字元或清單）多 __sheet；
 讀前面階段的輸出多 __stage（也帶著那些階段的系統欄位）；合併來源檔（spec 裡 ``combines`` 的步驟）
 之後多 __orig_*（合併前有的才有）。系統欄位只能在條件裡引用（spec 的 ``system_column_defs``）。"""
 BASE_SYSTEM = ("__source_file", "__line_no")
@@ -2581,6 +2581,14 @@ def _merge_column_rules(step: dict[str, Any], path: list[str | int], names_key: 
 # ── 驗證 ─────────────────────────────────────────────────────────
 
 
+def _multi_sheet(sheet: Any) -> bool:
+    """讀 Excel 時會不會讀到好幾張工作表（有系統欄位 __sheet）：清單、或有萬用字元 * ? [。
+    和 ``tablade.ingest.excel.multi_sheet`` 同樣的規則（這個檔不能 import tablade）。"""
+    if isinstance(sheet, list):
+        return True
+    return isinstance(sheet, str) and any(c in sheet for c in "*?[")
+
+
 def check_version(value: Any, current: str) -> Issue | None:
     path = ["tablade_recipe"]
     if not isinstance(value, str) or not VERSION_RE.fullmatch(value):
@@ -2950,6 +2958,19 @@ def link_issues(recipe: dict[str, Any], ref_fields: dict[str, list[str]]) -> lis
                         ),
                     )
                 )
+        sheet = source.get("sheet")
+        if isinstance(sheet, list):
+            seen_sheets: set[str] = set()
+            for k, item in enumerate(sheet):
+                if isinstance(item, str) and item.casefold() in seen_sheets:
+                    issues.append(
+                        _issue(
+                            ["stages", si, "input", "sheet", k],
+                            t(f"工作表「{item}」重複", f'Sheet "{item}" is listed more than once'),
+                        )
+                    )
+                if isinstance(item, str):
+                    seen_sheets.add(item.casefold())
         members = source.get("members")
         if source.get("reader") == "zip_lines" and not (
             isinstance(members, str) and members.strip()
@@ -3108,8 +3129,8 @@ def _semantic(
         else:
             known = input_columns.get(name) if isinstance(name, str) else None
             columns = known or spec.get("readers", {}).get(reader, {}).get("columns")
-            all_sheets = reader == "excel" and source.get("sheet") == "*"
-            system = list(BASE_SYSTEM) + (["__sheet"] if all_sheets else [])
+            many = reader == "excel" and _multi_sheet(source.get("sheet", ""))
+            system = list(BASE_SYSTEM) + (["__sheet"] if many else [])
         columns = list(columns) if columns is not None else None
         steps = stage.get("steps") if isinstance(stage.get("steps"), list) else []
         for i, raw_step in enumerate(steps):
@@ -3203,8 +3224,8 @@ def _system_ref_issues(
         return []
     if ref == "__sheet":
         why = t(
-            '只有讀 Excel 全部工作表（"sheet": "*"）的階段才有',
-            'Only stages that read every Excel worksheet ("sheet": "*") have it',
+            '只有讀好幾張 Excel 工作表（"sheet" 是 *、萬用字元或清單）的階段才有',
+            'Only stages that read several Excel worksheets ("sheet" is *, a wildcard or a list) have it',
         )
     elif ref == "__stage":
         why = t(

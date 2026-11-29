@@ -1,5 +1,5 @@
 {
-  "recipe_version": "1.3",
+  "recipe_version": "1.4",
   "spec": {
     "readers": {
       "csv": {
@@ -25,7 +25,7 @@
         ]
       }
     },
-    "recipe_version": "1.3",
+    "recipe_version": "1.4",
     "schema": {
       "$defs": {
         "Aggregation": {
@@ -864,7 +864,8 @@
                 "utf-8",
                 "utf-8-sig",
                 "cp950",
-                "big5hkscs"
+                "big5hkscs",
+                "gb18030"
               ],
               "type": "string"
             },
@@ -900,8 +901,20 @@
               "type": "string"
             },
             "sheet": {
-              "default": "",
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "minItems": 1,
+                  "type": "array"
+                }
+              ],
+              "default": ""
             },
             "stages": {
               "items": {

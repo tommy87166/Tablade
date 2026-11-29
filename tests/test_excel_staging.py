@@ -124,8 +124,10 @@ def test_peek_reads_into_the_cache_for_loading(tmp_path, workers, monkeypatch):
 def test_errors_are_the_same_in_workers(tmp_path, workers):
     write_xlsx(tmp_path / "a.xlsx", SHEETS)
     (tmp_path / "壞.xlsx").write_bytes(b"PK\x03\x04" + bytes(5000))
-    with pytest.raises(InputError, match="沒有工作表「沒有」（有：明細、說明）"):
-        scan_parts(["a.xlsx"], "excel", "auto", tmp_path, sheet="沒有")
+    files = scan_parts(["a.xlsx"], "excel", "auto", tmp_path, sheet="沒有")[1]
+    assert sources.file_warnings(files[0]) == [
+        "每個檔都沒有符合「沒有」的工作表，什麼都沒讀到（「a.xlsx」有：明細、說明）"
+    ]
     with pytest.raises(InputError, match=r"「壞\.xlsx」不是讀得了的 Excel 檔"):
         scan_parts(["壞.xlsx"], "excel", "auto", tmp_path)
     # 工作程序也用同一個語言

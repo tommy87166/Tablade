@@ -78,7 +78,7 @@
 | 引擎 | [Polars](https://pola.rs/) 2.x（Python API） | 每個步驟編譯成 LazyFrame 操作；預覽在 20 萬行以內整份讀進來，超過時用每個檔的開頭與結尾（最多前 10 萬行＋最後 1,000 行，所有檔加起來不超過依這台電腦的記憶體決定的額度），匯出時串流寫成 Parquet 或 CSV。 |
 | 視窗 | [pywebview](https://pywebview.flowrl.com/) 6 | 原生視窗（Windows 用 WebView2、macOS 用 WKWebView）。JS 直接呼叫 Python——**不起 HTTP 服務、不開 port**。 |
 | 前端 | React 19 + TypeScript + Vite，[shadcn/ui](https://ui.shadcn.com/)（Radix + Tailwind CSS v4） | build 成**單一、自給自足的 HTML 檔**（約 700 KB、gzip 後約 200 KB），由 Python 以字串載入。 |
-| 編碼 | Python codecs | 自動偵測 `utf-8-sig` → `cp950`；失敗時指出第一個無法解碼的位元組與行號，或（只有逐行讀取）把解不開的字換成 `�` 並警告。 |
+| 編碼 | Python codecs | 自動偵測 `utf-8-sig` → `cp950`；簡體中文（GBK、GB2312）手動選 `gb18030`；失敗時指出第一個無法解碼的位元組與行號，或（只有逐行讀取）把解不開的字換成 `�` 並警告。 |
 | Excel | [fastexcel](https://github.com/ToucanToco/fastexcel)（calamine） | 快速、唯讀的 XLSX / XLS 讀取。XML 試算表（SpreadsheetML 2003）用 Python 內建的 expat 串流讀取。 |
 | Recipe | pydantic v2 | 驗證 recipe JSON。 |
 | 打包 | PyInstaller 6 + uv | 同一份鎖定檔產出 `onefile` 與 `onedir`。 |
@@ -89,7 +89,7 @@
 |---|---|---|---|
 | `csv` | 乾淨的 CSV | 所有欄位（一律文字） | ✅ M0（系統欄位在 M1） |
 | `text_lines` | 爛格式 CSV / TXT 報表：每個實體行原封不動 | `__source_file`、`__line_no`、`line` | M1 |
-| `excel` | XLSX / XLSM / XLS / ODS，以及有些系統匯出成 `.xls` 的 XML 試算表（看檔案內容判斷，不看副檔名；XML 試算表串流讀取，大的匯出檔也只用固定的記憶體；其他 Excel 檔在另外的程序裡讀、存成暫存檔，好幾個大檔一起讀也不會讓主程式越來越大），指定工作表，或 `*` 讀每個檔的全部工作表：每一列都是資料（不當標題）、每一格都讀成文字 | `__source_file`、`__line_no`（Excel 的列號）、`A`、`B`、`C`…；`*` 時多一個 `__sheet`（每個工作表各自處理） | ✅ M4 |
+| `excel` | XLSX / XLSM / XLS / ODS，以及有些系統匯出成 `.xls` 的 XML 試算表（看檔案內容判斷，不看副檔名；XML 試算表串流讀取，大的匯出檔也只用固定的記憶體；其他 Excel 檔在另外的程序裡讀、存成暫存檔，好幾個大檔一起讀也不會讓主程式越來越大），指定工作表：名稱、萬用字元（例如 `明細*`，`*` 是全部工作表）或好幾項的清單，不分大小寫，沒有符合的檔略過並警告；每一列都是資料（不當標題）、每一格都讀成文字 | `__source_file`、`__line_no`（Excel 的列號）、`A`、`B`、`C`…；萬用字元或清單時多一個 `__sheet`（每個工作表各自處理） | ✅ M4 |
 | `parquet` | Parquet 檔：欄位與型別照檔案；檔案自己帶的 `__` 開頭欄位改名成「原始…」的一般欄保留 | `__source_file`（檔名）、`__line_no`（第幾列）、各欄 | ✅ M5 |
 | `stages` | 前面階段的結果：每個來源各自是一個來源（名稱是「@階段／檔名」）；要接成一份（附加）就用「合併來源檔」 | `__stage`、上游的系統欄位（警告照樣指回原始檔的行號）、各欄 | ✅ M5 |
 
@@ -249,7 +249,7 @@ uv run --group icons python scripts/make_icons.py    # 從 assets/icon.svg 重�
 tablade                              # 開啟視窗
 tablade selftest [--out result.json] # 用假資料自我檢測（結束代碼 0 表示通過）
 tablade gui --smoke                  # 開視窗、自我檢測後關閉
-tablade convert in.csv out.parquet [--encoding auto|utf-8|utf-8-sig|cp950|big5hkscs]
+tablade convert in.csv out.parquet [--encoding auto|utf-8|utf-8-sig|cp950|big5hkscs|gb18030]
 tablade run recipe.json [--out-dir 資料夾] [--json]  # 執行 recipe：輸出寫到 output/、處理紀錄寫到 log/（預設在 recipe 所在的資料夾），列出每一步的列數
 tablade validate recipe.json [--run] [--json]    # 驗證 recipe（--run：用真實資料試跑）
 tablade schema [--out spec.json]                 # 步驟目錄＋recipe JSON Schema

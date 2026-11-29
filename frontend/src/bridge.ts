@@ -314,12 +314,14 @@ export interface ViewState {
     decode_errors?: 'error' | 'replace'
     /** 換行：any 都算換行（預設）；crlf 只認 CRLF，欄位裡的換行留在同一行（只有逐行讀取、zip 裡的文字檔能用） */
     line_breaks?: 'any' | 'crlf'
-    /** Excel 的工作表名稱；空白代表第一個工作表，* 代表全部工作表 */
-    sheet: string
+    /** Excel 的工作表：空白是第一個工作表；名稱或萬用字元（* 是全部）；或好幾項的清單 */
+    sheet: string | string[]
     /** 讀取方式是 Excel 時，第一個 Excel 檔有哪些工作表 */
     sheets: string[]
     /** 第一個 Excel 檔是 XML 試算表、還沒掃描過：還不知道有哪些工作表（按「載入資料及預覽」後才列出） */
     sheets_pending: boolean
+    /** 第一個 Excel 檔裡符合目前寫法的工作表（還不知道有哪些工作表時是 null） */
+    sheet_matches: string[] | null
     error: string | null
     /** 預覽用的列數（大檔時是樣本的列數） */
     rows: number | null

@@ -75,6 +75,45 @@ def write_simple_csv(path: str | Path, n: int = 50, seed: int = 0, encoding: str
     return target
 
 
+SIMPLIFIED_HEADER = ("日期", "门店", "品号", "品名", "备注", "金额")
+SIMPLIFIED_STORES = ("北区门店", "中区门店", "南区门店")
+SIMPLIFIED_ITEMS = (("A001", "圆珠笔", 25), ("A002", "笔记本", 60), ("B010", "保温瓶", 450))
+SIMPLIFIED_RARE = "𠮷"
+"""GB18030 要用 4 位元組才編得出來的字（擴充區）：測切段、寬鬆解碼。"""
+
+
+def simplified_rows(n: int = 30, seed: int = 0) -> list[dict[str, str]]:
+    """簡體中文的門市銷售假資料；每 7 筆的備註有一個 4 位元組的字。"""
+    rng = random.Random(seed)
+    rows = []
+    for i in range(1, n + 1):
+        code, name, price = rng.choice(SIMPLIFIED_ITEMS)
+        qty = rng.randint(1, 9)
+        rows.append(
+            {
+                "日期": f"2026-01-{rng.randint(1, 28):02d}",
+                "门店": rng.choice(SIMPLIFIED_STORES),
+                "品号": code,
+                "品名": name,
+                "备注": f"单号 {i:04d}" + (f" {SIMPLIFIED_RARE}家" if i % 7 == 0 else ""),
+                "金额": str(price * qty),
+            }
+        )
+    return rows
+
+
+def write_simplified_csv(path: str | Path, n: int = 30, seed: int = 0) -> Path:
+    """簡體中文、GB18030 編碼的乾淨 CSV（含標題列、CRLF）。"""
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=SIMPLIFIED_HEADER, lineterminator="\r\n")
+    writer.writeheader()
+    writer.writerows(simplified_rows(n, seed))
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(buf.getvalue().encode("gb18030"))
+    return target
+
+
 EXPORT_COLUMNS = ("日期", "門市", "品號", "品名", "通路", "付款方式", "單號", "金額")
 
 

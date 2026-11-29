@@ -28,6 +28,7 @@ const encodings = () => ({
   'utf-8-sig': tr('UTF-8（BOM）', 'UTF-8 (BOM)'),
   cp950: tr('cp950（Big5）', 'cp950 (Big5)'),
   big5hkscs: 'Big5-HKSCS',
+  gb18030: tr('簡體中文（GB18030，含 GBK、GB2312）', 'Simplified Chinese (GB18030, incl. GBK, GB2312)'),
 })
 
 /** 已載入的檔案的「編碼」欄：XML 試算表（看內容判斷，讀成暫存的 Parquet）寫成看得懂的名稱（面板窄，寫短一點） */
@@ -65,6 +66,132 @@ interface InputProps {
 }
 
 const isGlob = (path: string) => /[*?[]/.test(path)
+
+/** 「自訂」：好幾項（名稱或萬用字元）的清單（Radix 的選項不能是空字串，用這個值代表） */
+const CUSTOM_SHEETS = '__custom__'
+const hasWildcard = (text: string) => /[*?[]/.test(text)
+
+/** 工作表：第一個／全部／第一個檔的每張工作表／自訂（名稱或萬用字元的清單）。 */
+function SheetField({ input, onInput }: { input: ViewState['input']; onInput: InputProps['onInput'] }) {
+  const sheet = input.sheet
+  const listed = Array.isArray(sheet) || (sheet !== '' && sheet !== ALL_SHEETS && hasWildcard(sheet))
+  const [customOpen, setCustomOpen] = useState(false)
+  const [entry, setEntry] = useState('')
+  const custom = listed || customOpen
+  const items = Array.isArray(sheet) ? sheet : sheet && sheet !== ALL_SHEETS ? [sheet] : []
+  const single = typeof sheet === 'string' && sheet !== '' && sheet !== ALL_SHEETS && !hasWildcard(sheet) ? sheet : null
+  const value = custom ? CUSTOM_SHEETS : sheet === '' ? FIRST_SHEET : (sheet as string)
+  const pick = (picked: string) => {
+    if (picked === CUSTOM_SHEETS) {
+      setCustomOpen(true)
+      if (single) onInput({ sheet: [single] }) // 目前選的那張變成清單的第一項
+      return
+    }
+    setCustomOpen(false)
+    onInput({ sheet: picked === FIRST_SHEET ? '' : picked })
+  }
+  const add = () => {
+    const text = entry.trim()
+    if (!text) return
+    onInput({ sheet: [...items, text] })
+    setEntry('')
+  }
+  const remove = (index: number) => onInput({ sheet: items.filter((_, i) => i !== index) })
+  return (
+    <div className="space-y-1.5">
+      <div className="text-xs text-muted-foreground">{tr('工作表', 'Sheet')}</div>
+      <Select value={value} onValueChange={pick}>
+        <SelectTrigger className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={FIRST_SHEET}>{tr('第一個工作表', 'First sheet')}</SelectItem>
+          <SelectItem value={ALL_SHEETS}>{tr('全部工作表（每個檔的每個工作表）', 'All sheets (every sheet in every file)')}</SelectItem>
+          {[...new Set([...input.sheets, ...(single ? [single] : [])])].map((name) => (
+            <SelectItem key={name} value={name}>
+              {input.sheets.includes(name) || input.sheets_pending ? name : tr(`${name}（找不到）`, `${name} (not found)`)}
+            </SelectItem>
+          ))}
+          <SelectItem value={CUSTOM_SHEETS}>{tr('自訂（萬用字元或好幾張）…', 'Custom (wildcards or several)…')}</SelectItem>
+        </SelectContent>
+      </Select>
+      {custom ? (
+        <div className="space-y-1.5 rounded-md border p-2">
+          {items.length ? (
+            <ul className="space-y-1">
+              {items.map((item, i) => (
+                <li key={`${i}-${item}`} className="flex items-center gap-1.5 text-sm">
+                  <span className="min-w-0 flex-1 truncate font-mono" title={item}>
+                    {item}
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={tr(`移除 ${item}`, `Remove ${item}`)}
+                    title={tr('從清單移除', 'Remove from list')}
+                    onClick={() => remove(i)}
+                  >
+                    <X />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          <form
+            className="flex gap-1.5"
+            onSubmit={(e) => {
+              e.preventDefault()
+              add()
+            }}
+          >
+            <Input
+              className="font-mono"
+              value={entry}
+              onChange={(e) => setEntry(e.target.value)}
+              placeholder={tr('名稱或萬用字元，例如 明細*', 'A name or wildcard, e.g. Detail*')}
+            />
+            <Button type="submit" size="sm" variant="outline" disabled={!entry.trim()}>
+              <Plus /> {tr('加入', 'Add')}
+            </Button>
+          </form>
+          <p className="text-xs text-muted-foreground">
+            {tr(
+              '每項是工作表名稱或萬用字元（* 任何字、? 一個字、[…] 其中一個字），不分大小寫；依檔案裡工作表的順序讀。沒有符合的檔會略過並產生警告。',
+              'Each item is a sheet name or a wildcard (* any text, ? one character, […] one of the characters), case-insensitive; sheets are read in the order they appear in the file. Files with no matching sheet are skipped with a warning.',
+            )}
+          </p>
+          {input.sheets_pending || input.sheet_matches === null || !items.length ? null : (
+            <p className="text-xs text-muted-foreground">
+              {input.sheet_matches.length
+                ? tr(`第一個檔符合：${input.sheet_matches.join('、')}`, `First file matches: ${input.sheet_matches.join(', ')}`)
+                : tr('第一個檔沒有符合的工作表（讀檔時會略過）', 'The first file has no matching sheet (it will be skipped)')}
+            </p>
+          )}
+        </div>
+      ) : null}
+      {input.sheets_pending ? (
+        <p className="text-xs text-muted-foreground">
+          {tr(
+            'XML 試算表要讀過整個檔才知道有哪些工作表：按「載入資料及預覽」後列出。',
+            'An XML Spreadsheet has to be read in full to list its sheets: they appear after “Load & preview”.',
+          )}
+        </p>
+      ) : null}
+      <p className="text-xs text-muted-foreground">
+        {tr(
+          '欄名是 A、B、C…，行號是 Excel 的列號；每一格都讀成文字。',
+          'Columns are named A, B, C…; line numbers are Excel row numbers; every cell is read as text.',
+        )}
+        {sheet === ALL_SHEETS || custom
+          ? tr(
+              '每個工作表各自處理，系統欄位 __sheet 記工作表名稱。',
+              ' Each sheet is processed separately; the system column __sheet holds the sheet name.',
+            )
+          : ''}
+      </p>
+    </div>
+  )
+}
 
 /** zip 裡要讀的檔（members）：離開欄位或按 Enter 才送出（Python 馬上重新掃描 zip 的目錄）。 */
 function MembersField({ value, onChange }: { value: string; onChange: (members: string) => void }) {
@@ -352,45 +479,7 @@ export function InputPanel({ state, onAddFiles, onAddEntry, onRemove, onInput }:
             )}
           </p>
         ) : input.reader === 'excel' ? (
-          <div className="space-y-1.5">
-            <div className="text-xs text-muted-foreground">{tr('工作表', 'Sheet')}</div>
-            <Select value={input.sheet || FIRST_SHEET} onValueChange={(sheet) => onInput({ sheet: sheet === FIRST_SHEET ? '' : sheet })}>
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={FIRST_SHEET}>{tr('第一個工作表', 'First sheet')}</SelectItem>
-                <SelectItem value={ALL_SHEETS}>
-                  {tr('全部工作表（每個檔的每個工作表）', 'All sheets (every sheet in every file)')}
-                </SelectItem>
-                {[...new Set([...input.sheets, ...(input.sheet && input.sheet !== ALL_SHEETS ? [input.sheet] : [])])].map((name) => (
-                  <SelectItem key={name} value={name}>
-                    {input.sheets.includes(name) || input.sheets_pending ? name : tr(`${name}（找不到）`, `${name} (not found)`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            {input.sheets_pending ? (
-              <p className="text-xs text-muted-foreground">
-                {tr(
-                  'XML 試算表要讀過整個檔才知道有哪些工作表：按「載入資料及預覽」後列出。',
-                  'An XML Spreadsheet has to be read in full to list its sheets: they appear after “Load & preview”.',
-                )}
-              </p>
-            ) : null}
-            <p className="text-xs text-muted-foreground">
-              {tr(
-                '欄名是 A、B、C…，行號是 Excel 的列號；每一格都讀成文字。',
-                'Columns are named A, B, C…; line numbers are Excel row numbers; every cell is read as text.',
-              )}
-              {input.sheet === ALL_SHEETS
-                ? tr(
-                    '每個工作表各自處理，系統欄位 __sheet 記工作表名稱。',
-                    ' Each sheet is processed separately; the system column __sheet holds the sheet name.',
-                  )
-                : ''}
-            </p>
-          </div>
+          <SheetField input={input} onInput={onInput} />
         ) : (
           <div className="space-y-1.5">
             <div className="text-xs text-muted-foreground">{tr('編碼', 'Encoding')}</div>

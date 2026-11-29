@@ -302,8 +302,11 @@ def test_refused(tmp_path, text, message):
 
 def test_missing_sheet(tmp_path):
     write_xml_spreadsheet(tmp_path / "x.xls", DATA)
-    with pytest.raises(InputError, match="沒有工作表「沒有」（有：明細、說明）"):
-        scan_parts(["x.xls"], "excel", "auto", tmp_path, sheet="沒有")
+    # 沒有這張工作表：略過、加一則警告（docs/sheet-select-gb18030-plan.md）
+    files = scan_parts(["x.xls"], "excel", "auto", tmp_path, sheet="沒有")[1]
+    assert sources.file_warnings(files[0]) == [
+        "每個檔都沒有符合「沒有」的工作表，什麼都沒讀到（「x.xls」有：明細、說明）"
+    ]
 
 
 # ── 工作表清單、peek ─────────────────────────────────────────────

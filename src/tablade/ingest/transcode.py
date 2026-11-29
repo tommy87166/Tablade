@@ -6,12 +6,14 @@
 只用標準函式庫、不載入 Polars：平行轉碼的工作程序也載入這個檔，要啟動得快、佔的記憶體少。
 
 大檔在換行處切成幾段，交給多個程序同時轉碼，接起來的結果和一個一個轉完全相同：
-cp950、Big5-HKSCS、UTF-8 的多位元組字元裡都不會出現 0x0A，所以 ``\\n`` 後面一定是一個字元的開頭；
+cp950、Big5-HKSCS、GB18030、UTF-8 的多位元組字元裡都不會出現 0x0A（GB18030 驗過每一個編得出來的字），
+所以 ``\\n`` 後面一定是一個字元的開頭；
 每段都在 ``\\n`` 後面結束，``\\r\\n`` 也不會被切開。
 
 寬鬆解碼（``errors=LENIENT``，docs/eudc-lenient-plan.md）：解不開的字換成 ``�``，照樣轉下去，並數換了幾個字、
 前幾個在第幾行。cp950、Big5-HKSCS 的 2 位元組字整個換成兩個 ``�``（Python 內建的 ``replace`` 只換掉前半個，
 後半個會漏出來，例如 ``8F 7C`` 變成 ``�|``）；兩個 ``�`` 剛好佔原本的 2 格，固定位置的報表不會偏。
+GB18030 的 2 位元組字與 4 位元組字也一樣換成兩個 ``�``（顯示寬度和一個中文字一樣）。
 """
 
 from __future__ import annotations
@@ -176,16 +178,39 @@ def _is_trail(byte: int) -> bool:
     return 0x40 <= byte <= 0x7E or 0xA1 <= byte <= 0xFE
 
 
+def _gb18030_width(data: bytes, start: int) -> int:
+    """GB18030 從 start 開始的字有幾個位元組（4、2；不像一個完整的字時是 1）：只看位元組的範圍。
+    4 位元組：0x81～0xFE、0x30～0x39、0x81～0xFE、0x30～0x39；2 位元組：0x81～0xFE、0x40～0x7E 或 0x80～0xFE。"""
+    lead = data[start]
+    if not 0x81 <= lead <= 0xFE or start + 1 >= len(data):
+        return 1
+    second = data[start + 1]
+    if 0x30 <= second <= 0x39:
+        if (
+            start + 3 < len(data)
+            and 0x81 <= data[start + 2] <= 0xFE
+            and 0x30 <= data[start + 3] <= 0x39
+        ):
+            return 4
+        return 1
+    return 2 if 0x40 <= second <= 0x7E or 0x80 <= second <= 0xFE else 1
+
+
 def _lenient(err: UnicodeError) -> tuple[str, int]:
-    """解不開的字換成 ``�``：多位元組編碼的 2 位元組字（lead byte 後面接合法的 trail）一起換成兩個。"""
+    """解不開的字換成 ``�``：多位元組編碼的 2 位元組字（lead byte 後面接合法的 trail）一起換成兩個；
+    GB18030 的 4 位元組字也換成兩個。後面的位元組不像同一個字的一部分時只換一個（不會吃掉後面的換行、逗號）。"""
     if not isinstance(err, UnicodeDecodeError):
         raise err
     hits = getattr(_hits, "positions", None)
     if hits is not None:
         hits.append(err.start)
     data, start = err.object, err.start
-    if err.encoding.replace("_", "-").lower().startswith("utf"):
+    encoding = err.encoding.replace("_", "-").lower()
+    if encoding.startswith("utf"):
         return "�", err.end  # UTF-8 照內建的範圍換：壞掉的位元組不會吞掉後面的 ASCII
+    if encoding == "gb18030":
+        width = _gb18030_width(data, start)
+        return ("��" if width > 1 else "�"), start + width
     if 0x81 <= data[start] <= 0xFE and start + 1 < len(data) and _is_trail(data[start + 1]):
         return "��", start + 2
     return "�", start + 1

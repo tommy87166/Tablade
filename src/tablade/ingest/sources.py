@@ -23,6 +23,7 @@ import contextlib
 import glob
 import hashlib
 import io
+import json
 import multiprocessing
 import os
 import re
@@ -132,6 +133,12 @@ class SourceFile:
     """「只認 CRLF」（``line_breaks: "crlf"``）時，照原樣留在行裡的換行（單獨的 ``\\n``、``\\r``）有幾個。"""
     inner_break_lines: tuple[int, ...] = ()
     """前 ``REPLACED_LINES`` 個留著換行的行（同一行只記一次）。"""
+    skipped_sheets: str | tuple[str, ...] | None = None
+    """讀 Excel 時這個檔沒有符合的工作表、略過了：寫的是哪些工作表（``input.sheet``）；沒有略過時是 None。"""
+    available_sheets: tuple[str, ...] = ()
+    """略過時，這個檔有哪些工作表（警告與處理紀錄用）。"""
+    skipped_all: bool = False
+    """每個檔都沒有符合的工作表（什麼都沒讀到）：記在第一個檔上，警告排在最前面。"""
 
     @property
     def name(self) -> str:
@@ -1627,7 +1634,7 @@ def scan_parts(
     encoding: str,
     base_dir: Path,
     progress: Progress = None,
-    sheet: str = "",
+    sheet: excel.Sheets = "",
     on_file: Callable[[int, str], None] | None = None,
     members: str = "",
     decode_errors: str = "error",
@@ -1635,7 +1642,8 @@ def scan_parts(
 ) -> tuple[list[Part], list[SourceFile]]:
     """每個來源檔一個 LazyFrame（依檔案清單的順序），欄位對齊成同一組。
 
-    ``sheet`` 只有 ``reader="excel"`` 時用：工作表名稱，空白代表第一個工作表。
+    ``sheet`` 只有 ``reader="excel"`` 時用：空白是第一個工作表；名稱或萬用字元（``*`` 是全部）；或好幾項的清單
+    （``excel.select_sheets``）。沒有符合的工作表的檔略過，``files`` 裡照樣有一筆（列數 0、``skipped_sheets``）。
     ``members`` 只有 ``reader="zip_lines"`` 時用：zip 裡要讀的檔（檔案清單是 zip）。
     ``decode_errors`` 只有逐行讀取（``text_lines``、``zip_lines``）時用：``"replace"`` 是寬鬆解碼，
     解不開的字換成 ``�``（``SourceFile.replaced`` 記字數）；其他讀取方式一律嚴格。
@@ -1663,7 +1671,8 @@ def scan_parts(
                 on_file(i, name)
             if reader == "excel":
                 for part, info in _scan_excel(path, sheet, name, progress, batch):
-                    parts.append(part)
+                    if part is not None:  # None：沒有符合的工作表，略過這個檔
+                        parts.append(part)
                     files.append(info)
                 continue
             _scan_other(path, name, reader, encoding, progress, errors, breaks, parts, files)
@@ -1673,7 +1682,19 @@ def scan_parts(
         raise
     if batch is not None and batch.jobs:
         _shutdown_excel_pool()  # 讀完了：閒著的工作程序（每讀完一個檔會補開一個）也關掉
+    if reader == "excel" and files and not parts:
+        parts, files = _nothing_read(files, sheet)
     return align(parts), files
+
+
+def _nothing_read(
+    files: list[SourceFile], sheet: excel.Sheets
+) -> tuple[list[Part], list[SourceFile]]:
+    """每個檔都沒有符合的工作表：一個 0 列、只有系統欄位的來源（名稱是第一個檔），警告記在第一個檔上。"""
+    first = replace(files[0], skipped_all=True)
+    schema = {SOURCE_FILE: pl.String, **({SHEET: pl.String} if excel.multi_sheet(sheet) else {})}
+    empty = pl.LazyFrame(schema={**schema, LINE_NO: pl.Int64})
+    return [(first.name, empty)], [first, *files[1:]]
 
 
 def _scan_other(
@@ -1789,8 +1810,17 @@ def line_break_hint(file: SourceFile) -> str | None:
 
 
 def file_warnings(file: SourceFile) -> list[str]:
-    """一個來源檔的警告（寬鬆解碼換了字、只認 CRLF 時留在行裡的換行）。"""
-    return [w for w in (decode_warning(file), line_break_warning(file)) if w]
+    """一個來源檔的警告（沒有符合的工作表、寬鬆解碼換了字、只認 CRLF 時留在行裡的換行）。"""
+    return [w for w in (sheet_warning(file), decode_warning(file), line_break_warning(file)) if w]
+
+
+def sheet_warning(file: SourceFile) -> str | None:
+    """讀 Excel 時這個檔沒有符合的工作表、略過了的警告。"""
+    if file.skipped_sheets is None:
+        return None
+    return excel.skipped_sheets(
+        file.path, file.skipped_sheets, list(file.available_sheets), every=file.skipped_all
+    )
 
 
 def parquet_names(columns: list[str]) -> dict[str, str]:
@@ -1842,11 +1872,11 @@ def _scan_parquet(path: Path, name: str, progress: Progress) -> tuple[pl.LazyFra
 
 def _scan_excel(
     path: Path,
-    sheet: str,
+    sheet: excel.Sheets,
     name: str,
     progress: Progress,
     batch: _ExcelBatch | None = None,
-) -> list[tuple[Part, SourceFile]]:
+) -> list[tuple[Part | None, SourceFile]]:
     """一個 Excel 檔：一個工作表一個來源；工作表是 ``*`` 時讀全部工作表，多一個 __sheet 欄。
 
     XML 試算表（看內容判斷，不看副檔名）走 ``_scan_xml_sheet``：串流解析成暫存的 Parquet。
@@ -1858,7 +1888,9 @@ def _scan_excel(
         batch.get(path, name) if batch is not None else prepare_excel(path, name, sheet, progress)
     )
     book = prepared.workbook
-    with_sheet = sheet == excel.ALL_SHEETS
+    if not book.sheets:  # 沒有符合的工作表：略過這個檔（處理紀錄照樣記一筆，列數 0）
+        return [(None, _skipped(name, book.bytes, book.sha256, "excel", sheet, book.available))]
+    with_sheet = excel.multi_sheet(sheet)
     out = []
     for one in book.sheets:
         info = SourceFile(
@@ -1866,6 +1898,15 @@ def _scan_excel(
         )
         out.append(((info.name, _excel_frame(one, name, with_sheet)), info))
     return out
+
+
+def _skipped(
+    name: str, size: int, digest: str, encoding: str, sheet: excel.Sheets, available
+) -> SourceFile:
+    wanted = sheet if isinstance(sheet, str) else tuple(sheet)
+    return SourceFile(
+        name, size, digest, encoding, 0, skipped_sheets=wanted, available_sheets=tuple(available)
+    )
 
 
 # ── Excel：在工作程序裡讀、寫成暫存的 Parquet（docs/excel-staging-plan.md）──────────────
@@ -1894,9 +1935,15 @@ class _WorkerDied(RuntimeError):
     """讀 Excel 的工作程序開始讀了，卻意外結束（多半是記憶體不夠被系統結束）。"""
 
 
-def _excel_key(path: Path, sheet: str) -> tuple[str, int, int, str]:
+def _excel_key(path: Path, sheet: excel.Sheets) -> tuple[str, int, int, str]:
     stat = path.stat()
-    return (str(path.resolve()), stat.st_size, stat.st_mtime_ns, sheet)
+    wanted = sheet if isinstance(sheet, str) else list(sheet)  # 清單也能當鍵
+    return (
+        str(path.resolve()),
+        stat.st_size,
+        stat.st_mtime_ns,
+        json.dumps(wanted, ensure_ascii=False),
+    )
 
 
 def _excel_cached(key: tuple[str, int, int, str]) -> ExcelPrepared | None:
@@ -1966,8 +2013,9 @@ def _excel_result(result: excel.StagedWorkbook | str, folder: Path) -> excel.Sta
 class _ExcelJob:
     """一個 Excel 檔：在主程序讀，或交給工作程序（``submit``）再等結果（``result``）。"""
 
-    def __init__(self, path: Path, name: str, sheet: str) -> None:
-        self.path, self.name, self.sheet = path, name, sheet
+    def __init__(self, path: Path, name: str, sheet: excel.Sheets) -> None:
+        self.path, self.name = path, name
+        self.sheet = sheet if isinstance(sheet, str) else tuple(sheet)
         self.key = _excel_key(path, sheet)
         self.folder: Path | None = None
         self.future: Any = None
@@ -2018,7 +2066,9 @@ class _ExcelBatch:
     """同一次要讀的好幾個 Excel 檔：大的先交給工作程序（估計的記憶體加起來不超過 ``_excel_budget()``），
     依檔案清單的順序取結果（``get``），每取一個就再送下一個。小檔、開不了工作程序時在主程序讀。"""
 
-    def __init__(self, paths: list[Path], names: list[str], sheet: str, progress: Progress) -> None:
+    def __init__(
+        self, paths: list[Path], names: list[str], sheet: excel.Sheets, progress: Progress
+    ) -> None:
         self.progress, self.sheet = progress, sheet
         self.jobs: dict[Path, _ExcelJob] = {}
         self.queue: list[_ExcelJob] = []
@@ -2098,7 +2148,9 @@ class _ExcelBatch:
         _shutdown_excel_pool()
 
 
-def prepare_excel(path: Path, name: str, sheet: str, progress: Progress = None) -> ExcelPrepared:
+def prepare_excel(
+    path: Path, name: str, sheet: excel.Sheets, progress: Progress = None
+) -> ExcelPrepared:
     """一個 Excel 檔寫成暫存的 Parquet（依路徑＋大小＋修改時間＋工作表快取）。大檔在工作程序裡讀。
 
     讀不了時丟出 ``InputError``；工作程序開始讀了才意外結束時也是（多半是記憶體不夠，不在主程序重讀）。
@@ -2405,25 +2457,27 @@ def _xml_frame(sheet: XmlSheet, name: str, with_sheet: bool) -> pl.LazyFrame:
 
 
 def _scan_xml_sheet(
-    path: Path, sheet: str, name: str, progress: Progress
-) -> list[tuple[Part, SourceFile]]:
+    path: Path, sheet: excel.Sheets, name: str, progress: Progress
+) -> list[tuple[Part | None, SourceFile]]:
     prepared = prepare_xml_sheet(path, name, progress)
     names = [s.name for s in prepared.sheets]
-    if not names:
-        raise InputError(str(excel.no_sheets(name)))
-    if sheet == excel.ALL_SHEETS:
-        out = []
-        for one in prepared.sheets:
-            info = SourceFile(
-                name, prepared.bytes, prepared.sha256, XML_ENCODING, one.rows, sheet=one.name
-            )
-            out.append(((info.name, _xml_frame(one, name, with_sheet=True)), info))
-        return out
-    if sheet and sheet not in names:
-        raise InputError(str(excel.missing_sheet(name, sheet, names)))
-    one = prepared.sheets[names.index(sheet) if sheet else 0]
-    info = SourceFile(name, prepared.bytes, prepared.sha256, XML_ENCODING, one.rows)
-    return [((name, _xml_frame(one, name, with_sheet=False)), info)]
+    targets = excel.select_sheets(names, sheet)
+    if not targets:  # 沒有符合的工作表（或根本沒有工作表）：略過這個檔
+        return [(None, _skipped(name, prepared.bytes, prepared.sha256, XML_ENCODING, sheet, names))]
+    with_sheet = excel.multi_sheet(sheet)
+    out: list[tuple[Part | None, SourceFile]] = []
+    for target in targets:
+        one = prepared.sheets[names.index(target)]
+        info = SourceFile(
+            name,
+            prepared.bytes,
+            prepared.sha256,
+            XML_ENCODING,
+            one.rows,
+            sheet=one.name if with_sheet else None,
+        )
+        out.append(((info.name, _xml_frame(one, name, with_sheet=with_sheet)), info))
+    return out
 
 
 def _schema_text(schema: pl.Schema) -> str:
@@ -2628,14 +2682,16 @@ def peek_columns(
     reader: str,
     encoding: str,
     base_dir: Path,
-    sheet: str = "",
+    sheet: excel.Sheets = "",
     members: str = "",
     quick: bool = False,
+    notes: list[str] | None = None,
 ) -> list[str] | None:
     """不讀整個檔案，只取得 input 的資料欄位（給驗證器檢查欄位引用）。
 
     ``quick`` 時 Excel、XML 試算表不讀內容（只看檔案的種類、xlsx 等打開活頁簿看工作表在不在），
     回傳 None（不檢查欄位引用；開啟 Recipe 用，docs/open-recipe-plan.md）。
+    Excel 的檔沒有符合的工作表時（讀檔時會略過）不算錯：警告加進 ``notes``，那個檔不算欄位。
 
     每個檔都看（只讀標題列），欄位取聯集、依第一次出現的順序：引擎讀多個檔時也是對齊成同一組欄位，
     缺的欄是空值（DESIGN.md §5.3）。檔案太多（``PEEK_MAX_FILES``、Excel 是 ``PEEK_MAX_EXCEL``）時
@@ -2654,20 +2710,34 @@ def peek_columns(
     if len(paths) > (PEEK_MAX_EXCEL if reader == "excel" else PEEK_MAX_FILES):
         return None
     seen: dict[str, None] = {}
-    unknown = False
+    unknown, counted = False, False
     for path in paths:
-        found = _peek_one(path, reader, encoding, sheet, quick)
+        found = _peek_one(path, reader, encoding, sheet, quick, notes)
+        if found is SKIPPED:
+            continue
         if found is None:
             unknown = True  # 還是看完每個檔：找不到工作表、不是 Excel 這類錯誤照樣報
             continue
+        counted = True
         seen.update(dict.fromkeys(found))
-    return None if unknown else list(seen)
+    # 每個檔都略過（讀進 0 列）時不檢查欄位引用：警告已經說明原因
+    return None if unknown or (paths and not counted) else list(seen)
+
+
+SKIPPED: list[str] = []
+"""``_peek_one``：這個檔沒有符合的工作表（讀檔時略過），不算欄位。"""
 
 
 def _peek_one(
-    path: Path, reader: str, encoding: str, sheet: str, quick: bool = False
+    path: Path,
+    reader: str,
+    encoding: str,
+    sheet: excel.Sheets,
+    quick: bool = False,
+    notes: list[str] | None = None,
 ) -> list[str] | None:
-    """一個檔的資料欄位（只讀標題列）；``quick`` 時 Excel、XML 試算表回傳 None（不讀內容）。"""
+    """一個檔的資料欄位（只讀標題列）；``quick`` 時 Excel、XML 試算表回傳 None（不讀內容）；
+    沒有符合的工作表時回傳 ``SKIPPED``、警告加進 ``notes``。"""
     if reader == "parquet":
         try:
             return list(parquet_names(pl.read_parquet_schema(path).keys()).values())
@@ -2680,19 +2750,24 @@ def _peek_one(
             ) from None
     if reader == "excel":
         kind = excel.file_kind(path)  # 只讀開頭 64 KB
-        if quick:
-            try:
-                _check_sheet_quickly(path, kind, sheet)
-            except excel.ExcelError as err:
-                raise InputError(str(err)) from None
-            return None
-        if kind in excel.FASTEXCEL_KINDS:
-            # calamine 只看第一列也要讀完整張表：走同一個暫存與快取（大檔在工作程序裡讀，之後載入不用再讀）
-            book = prepare_excel(path, path.name, sheet).workbook
-            width = max((one.width for one in book.sheets), default=0)
-            return [excel.column_letter(i) for i in range(width)]
         try:
-            return excel.peek_columns(path, sheet)
+            if quick:
+                return _check_sheet_quickly(path, kind, sheet, notes)
+            if kind in excel.FASTEXCEL_KINDS:
+                # calamine 只看第一列也要讀完整張表：走同一個暫存與快取（之後載入不用再讀）
+                book = prepare_excel(path, path.name, sheet).workbook
+                if not book.sheets:
+                    return _note_skipped(path, sheet, list(book.available), notes)
+                width = max(one.width for one in book.sheets)
+                return [excel.column_letter(i) for i in range(width)]
+            if kind != excel.XML_SHEET:
+                raise excel.kind_error(kind, path.name)
+            names = excel.sheet_names(path)
+            targets = excel.select_sheets(names, sheet)
+            if not targets:
+                return _note_skipped(path, sheet, names, notes)
+            width = xml_sheet.peek_width(path, targets)
+            return [excel.column_letter(i) for i in range(width)]
         except excel.ExcelError as err:
             raise InputError(str(err)) from None
     with path.open("rb") as f:  # 只讀開頭（幾 GB 的檔也不整個讀進記憶體）
@@ -2702,18 +2777,27 @@ def _peek_one(
     return pl.read_csv(io.StringIO(text + "\n"), infer_schema=False).columns if text else []
 
 
-def _check_sheet_quickly(path: Path, kind: str, sheet: str) -> None:
-    """不讀內容的檢查：不是 Excel 的檔照樣報錯；xlsx、xls、ods 打開活頁簿看工作表在不在（很快）；
-    XML 試算表要整份掃描才知道有哪些工作表，不看（「載入資料及預覽」時再報）。"""
+def _check_sheet_quickly(
+    path: Path, kind: str, sheet: excel.Sheets, notes: list[str] | None
+) -> list[str] | None:
+    """不讀內容的檢查：不是 Excel 的檔照樣報錯；xlsx、xls、ods 打開活頁簿看有沒有符合的工作表（很快，
+    沒有時是警告：讀檔時會略過）；XML 試算表要整份掃描才知道有哪些工作表，不看。回傳 None（不知道欄位）。"""
     if kind == excel.XML_SHEET:
-        return
+        return None
     if kind not in excel.FASTEXCEL_KINDS:
         raise excel.kind_error(kind, path.name)
     names = excel.sheet_names(path)
-    if not names:
-        raise excel.no_sheets(path.name)
-    if sheet and sheet != excel.ALL_SHEETS and sheet not in names:
-        raise excel.missing_sheet(path.name, sheet, names)
+    if not excel.select_sheets(names, sheet):
+        return _note_skipped(path, sheet, names, notes)
+    return None
+
+
+def _note_skipped(
+    path: Path, sheet: excel.Sheets, names: list[str], notes: list[str] | None
+) -> list[str]:
+    if notes is not None:
+        notes.append(excel.skipped_sheets(path.name, sheet, names))
+    return SKIPPED
 
 
 def _lenient(raw: bytes) -> str:

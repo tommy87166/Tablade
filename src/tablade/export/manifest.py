@@ -142,6 +142,19 @@ def build_manifest(
                     if f.replaced
                     else {}
                 ),
+                # 讀 Excel：沒有符合的工作表、略過的檔（寫的是哪些工作表、這個檔有哪些）
+                **(
+                    {
+                        "sheets_skipped": {
+                            "wanted": [f.skipped_sheets]
+                            if isinstance(f.skipped_sheets, str)
+                            else list(f.skipped_sheets),
+                            "available": list(f.available_sheets),
+                        }
+                    }
+                    if f.skipped_sheets is not None
+                    else {}
+                ),
                 # 只認 CRLF：照原樣留在行裡的換行有幾個、前幾個在第幾行
                 **(
                     {

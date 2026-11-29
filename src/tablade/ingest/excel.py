@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import codecs
+import fnmatch
 import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
@@ -151,6 +152,66 @@ def missing_sheet(name: str, sheet: str, names: list[str]) -> ExcelError:
 
 def no_sheets(name: str) -> ExcelError:
     return ExcelError(t(f"「{name}」沒有任何工作表", f'"{name}" has no sheets'))
+
+
+# ── 選工作表：名稱、萬用字元、清單（docs/sheet-select-gb18030-plan.md）──────────────
+
+Sheets = str | list[str] | tuple[str, ...]
+"""``input.sheet``：空白是第一個工作表；名稱或萬用字元（``*`` 是全部）；或好幾項的清單。"""
+WILDCARDS = "*?["
+"""Excel 的工作表名稱不能有 ``* ? [ ]``：有這些字就是萬用字元。"""
+
+
+def sheet_items(sheet: Sheets) -> list[str]:
+    return [sheet] if isinstance(sheet, str) else list(sheet)
+
+
+def multi_sheet(sheet: Sheets) -> bool:
+    """會不會讀到好幾張工作表（多一個系統欄位 ``__sheet``）：清單、或有萬用字元。
+    只寫一個名稱時沒有（現有的 Recipe 不變）。``recipe/validator.py`` 有一份一樣的規則。"""
+    return not isinstance(sheet, str) or any(c in sheet for c in WILDCARDS)
+
+
+def select_sheets(names: list[str], sheet: Sheets) -> list[str]:
+    """這個檔要讀哪幾張工作表（依檔案裡的順序、不重複；可能是空的）。
+
+    空白是第一個工作表。清單的每一項：名稱大小寫不分、完全一樣才算；有 ``* ? [`` 的是萬用字元
+    （``fnmatch``，大小寫不分）。名稱完全一樣的優先：ods 等的名稱裡可能真的有 ``[``。
+    """
+    if isinstance(sheet, str) and sheet == "":
+        return names[:1]
+    folded = [n.casefold() for n in names]
+    picked: set[int] = set()
+    for item in sheet_items(sheet):
+        key = item.casefold()
+        exact = {i for i, n in enumerate(folded) if n == key}
+        if exact:
+            picked |= exact
+        elif any(c in item for c in WILDCARDS):
+            picked |= {i for i, n in enumerate(folded) if fnmatch.fnmatchcase(n, key)}
+    return [names[i] for i in sorted(picked)]
+
+
+def sheets_text(sheet: Sheets) -> str:
+    """寫了哪些工作表（警告裡用）：「明細*、退貨」；空白寫成「第一個工作表」。"""
+    if isinstance(sheet, str) and sheet == "":
+        return t("第一個工作表", "the first sheet")
+    return t("、", ", ").join(sheet_items(sheet))
+
+
+def skipped_sheets(name: str, sheet: Sheets, names: list[str], every: bool = False) -> str:
+    """沒有符合的工作表、略過這個檔的警告；``every`` 是每個檔都沒有（什麼都沒讀到）。"""
+    have = t("、", ", ").join(names) if names else t("沒有工作表", "no sheets")
+    wanted = sheets_text(sheet)
+    if every:
+        return t(
+            f"每個檔都沒有符合「{wanted}」的工作表，什麼都沒讀到（「{name}」有：{have}）",
+            f'No file has a sheet matching "{wanted}", so nothing was read ("{name}" has: {have})',
+        )
+    return t(
+        f"「{name}」沒有符合「{wanted}」的工作表，略過（有：{have}）",
+        f'"{name}" has no sheet matching "{wanted}"; skipped (sheets: {have})',
+    )
 
 
 def column_letter(index: int) -> str:
@@ -343,12 +404,15 @@ class StagedSheet:
 @dataclass(frozen=True)
 class StagedWorkbook:
     sheets: tuple[StagedSheet, ...]
+    """要讀的工作表（``select_sheets``）；沒有符合的時候是空的（這個檔略過）。"""
     bytes: int
     sha256: str
+    available: tuple[str, ...] = ()
+    """這個檔有哪些工作表（略過時寫在警告裡）。"""
 
 
-ExcelJob = tuple[str, str, str, str, str]
-"""讀一個 Excel 檔：（檔案, 顯示名稱, 工作表（名稱、空白是第一個、``*`` 是全部）, 暫存檔的前綴, 語言）。"""
+ExcelJob = tuple[str, str, Sheets, str, str]
+"""讀一個 Excel 檔：（檔案, 顯示名稱, 工作表（``Sheets``）, 暫存檔的前綴, 語言）。"""
 
 
 def stage_workbook(job: ExcelJob) -> StagedWorkbook | str:
@@ -357,14 +421,22 @@ def stage_workbook(job: ExcelJob) -> StagedWorkbook | str:
     讀出來的值和 ``read_sheet`` 一樣。讀不了時回傳錯誤訊息（用 ``job`` 帶來的語言）；寫檔失敗等其他錯誤照原樣丟出。
     一開始先寫一個 ``<前綴>.started``：工作程序意外結束時，主程序看它分得出「開始讀了才結束」和「根本沒開起來」。
     """
+    path_text, name, sheet, prefix, lang = job
+    marker = Path(prefix + ".started")
+    marker.touch()
+    try:
+        return _stage(Path(path_text), name, sheet, prefix, lang)
+    finally:
+        marker.unlink(missing_ok=True)  # 讀完（或讀不了）就不需要了；程序被結束時才會留著
+
+
+def _stage(path: Path, name: str, sheet: Sheets, prefix: str, lang: str) -> StagedWorkbook | str:
     from ..i18n import set_lang
 
-    path_text, name, sheet, prefix, lang = job
-    Path(prefix + ".started").touch()
     set_lang(lang)
-    path = Path(path_text)
     try:
-        targets = sheet_names(path) if sheet == ALL_SHEETS else [sheet]
+        names = sheet_names(path)
+        targets = select_sheets(names, sheet)
         staged = []
         for i, one in enumerate(targets):
             frame = read_sheet(path, one, name)
@@ -376,22 +448,4 @@ def stage_workbook(job: ExcelJob) -> StagedWorkbook | str:
             del frame
     except ExcelError as err:
         return str(err)
-    return StagedWorkbook(tuple(staged), path.stat().st_size, sha256(path))
-
-
-def peek_columns(path: Path, sheet: str) -> list[str]:
-    """工作表有幾欄（A、B、C…），不讀整張表；全部工作表時取最寬的那一張。"""
-    if file_kind(path) == XML_SHEET:
-        from . import xml_sheet
-
-        names = _xml_names(path)
-        if sheet == ALL_SHEETS:
-            targets = names
-        else:
-            targets = [sheet or names[0]]
-            if targets[0] not in names:
-                raise missing_sheet(path.name, sheet, names)
-        return [column_letter(i) for i in range(xml_sheet.peek_width(path, targets))]
-    sheets = sheet_names(path) if sheet == ALL_SHEETS else [sheet]
-    width = max((_sheet(path, s, path.name, n_rows=1)[1].width for s in sheets), default=0)
-    return [column_letter(i) for i in range(width)]
+    return StagedWorkbook(tuple(staged), path.stat().st_size, sha256(path), tuple(names))
