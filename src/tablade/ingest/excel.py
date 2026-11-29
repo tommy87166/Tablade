@@ -168,22 +168,32 @@ def _reader(path: Path, name: str, kind: str | None = None):
     source = path if path.suffix.lower() in _MATCHING[kind] else path.read_bytes()
     try:
         return fastexcel.read_excel(source)
-    except fastexcel.FastExcelError as err:
-        detail = str(err).splitlines()[0] if str(err) else ""
-        hint = (
-            t(
-                "。如果檔案有設密碼，先在 Excel 取消密碼",
-                ". If it has a password, remove it in Excel first",
-            )
-            if kind == OLE
-            else ""
+    except BaseException as err:
+        raise _unreadable(err, name, kind) from None
+
+
+def _unreadable(err: BaseException, name: str, kind: str) -> BaseException:
+    """fastexcel 的錯誤 → 畫面上的訊息。壞掉的檔有時會讓 calamine（Rust）panic：PyO3 把它變成
+    ``PanicException``（不是 Exception 的子類別），也當成讀不了。其他例外（例如按了停止）照原樣丟出。"""
+    import fastexcel
+
+    if not isinstance(err, fastexcel.FastExcelError) and type(err).__name__ != "PanicException":
+        return err
+    detail = str(err).splitlines()[0] if str(err) else ""
+    hint = (
+        t(
+            "。如果檔案有設密碼，先在 Excel 取消密碼",
+            ". If it has a password, remove it in Excel first",
         )
-        raise ExcelError(
-            t(
-                f"「{name}」不是讀得了的 Excel 檔（{detail}）{hint}",
-                f'"{name}" is not a readable Excel file ({detail}){hint}',
-            )
-        ) from None
+        if kind == OLE
+        else ""
+    )
+    return ExcelError(
+        t(
+            f"「{name}」不是讀得了的 Excel 檔（{detail}）{hint}",
+            f'"{name}" is not a readable Excel file ({detail}){hint}',
+        )
+    )
 
 
 def sheet_names(path: Path) -> list[str]:
@@ -214,9 +224,12 @@ def _sheet(path: Path, sheet: str, name: str, n_rows: int | None = None):
     if not names:
         raise no_sheets(name)
     # header_row=None：每一列都是資料；skip_rows=0：連最上面的空白列也保留，列號才對得上
-    return reader.load_sheet(
-        sheet or 0, header_row=None, dtypes="string", skip_rows=0, n_rows=n_rows
-    )
+    try:
+        return reader.load_sheet(
+            sheet or 0, header_row=None, dtypes="string", skip_rows=0, n_rows=n_rows
+        )
+    except BaseException as err:
+        raise _unreadable(err, name, file_kind(path)) from None
 
 
 def sha256(path: Path) -> str:

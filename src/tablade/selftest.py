@@ -146,6 +146,66 @@ def run_selftest() -> dict[str, Any]:
                 f"are correct (fastexcel {version})",
             )
 
+        def xml_spreadsheet() -> str:
+            # 系統匯出的 .xls 其實是 XML 試算表：看內容判斷、串流解析；也開 2 個工作程序切段解析一次
+            # （確認打包後的工作程序載入得了解析的程式），結果要和單核心一樣
+            import shutil
+
+            from .fixtures import excel_export, write_xml_export
+            from .ingest import excel, sources
+
+            path = write_xml_export(Path(tmp) / "匯出.xls", n=300, seed=0)  # i18n-ignore：檔名
+            assert excel.file_kind(path) == excel.XML_SHEET, t(
+                "認不出 XML 試算表", "The XML Spreadsheet wasn't recognized"
+            )
+            single = sources.prepare_xml_sheet(path, path.name, parallel_min=1 << 62)
+            try:
+                frame = sources._xml_frame(single.sheets[0], path.name, False).collect()
+                first = excel_export(300, 0)[1][0]
+                row = frame.row(4, named=True)
+                assert row["__line_no"] == 5, t(
+                    "XML 試算表的列號對不上", "XML Spreadsheet row numbers don't match"
+                )
+                assert (
+                    row["A"] == first["日期"] and row["F"] == first["金額"]
+                ), (  # i18n-ignore：欄名
+                    t(
+                        "XML 試算表的日期或數字讀錯了",
+                        "XML Spreadsheet dates or numbers were read incorrectly",
+                    )
+                )
+                # 同一個檔有快取：先刪掉單核心的暫存，下面才會真的用工作程序再解析一次
+                shutil.rmtree(single.folder, ignore_errors=True)
+                pool = sources.new_pool(SELFTEST_WORKERS)
+                try:
+                    parallel = sources.prepare_xml_sheet(path, path.name, pool=pool, segment=4096)
+                except sources.PoolUnavailable:
+                    sources._pool_failed = True
+                    return t(
+                        f"讀回 {frame.height} 列，列號、日期、數字正確；這台電腦不能開工作程序，大檔改用單核心解析",
+                        f"Read back {plural(frame.height, 'row', 'rows')}; row numbers, dates and numbers are "
+                        "correct. This computer can't start worker processes, so large files are parsed "
+                        "on a single core",
+                    )
+                finally:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                try:
+                    pieces = len(parallel.sheets[0].files)
+                    got = sources._xml_frame(parallel.sheets[0], path.name, False).collect()
+                finally:
+                    shutil.rmtree(parallel.folder, ignore_errors=True)
+            finally:
+                shutil.rmtree(single.folder, ignore_errors=True)
+            assert pieces > 1 and got.equals(frame), t(
+                "平行解析 XML 試算表的結果和單核心不同",
+                "Parsing the XML Spreadsheet in parallel gave a different result than single-core",
+            )
+            return t(
+                f"讀回 {frame.height} 列，列號、日期、數字正確；切成 {pieces} 段平行解析，結果與單核心相同",
+                f"Read back {plural(frame.height, 'row', 'rows')}; row numbers, dates and numbers are "
+                f"correct. Parsed in {pieces} parts in parallel, same result as single-core",
+            )
+
         def parallel_transcode() -> str:
             # 不管這台電腦有幾個核心，都實際開 2 個工作程序轉碼一次（切成很小的段，強迫走平行），
             # 確認打包後的 App 開得了工作程序；核心太少時，平常的大檔才改用單核心
@@ -348,6 +408,15 @@ def run_selftest() -> dict[str, Any]:
                     "Can read Excel sheets (row numbers, dates, numbers)",
                 ),
                 excel_engine,
+            ),
+            (
+                t("讀 XML 試算表", "Read XML Spreadsheets"),
+                t(
+                    "系統匯出的 XML 試算表（.xls）讀得出來，平行解析和單核心結果相同",
+                    "XML Spreadsheets exported by other systems (.xls) can be read, with the same "
+                    "result in parallel and on a single core",
+                ),
+                xml_spreadsheet,
             ),
             (
                 t("多核心轉碼", "Multi-core transcoding"),

@@ -133,6 +133,7 @@ def test_selftest_is_in_english(monkeypatch):
         "Read Parquet back and compare",
         "Lazy query",
         "Read Excel",
+        "Read XML Spreadsheets",
         "Multi-core transcoding",
         "Deflate64 (Rust module)",
         "Run the sample Recipe in full",

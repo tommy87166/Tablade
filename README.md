@@ -238,7 +238,7 @@ The skill's version is the recipe format version, so a skill always writes recip
 |---|---|
 | Unit tests (`pytest`) | all pass (about 900; every step's documented examples run as tests; the UI's session is driven step by step like a user) |
 | Example recipe (`examples/sales_detail.recipe.json`, 2 cp950 files, 94 lines → 70 rows) | ✅ output matches the expected rows; every row's `__line_no` points to its physical line |
-| Self-test inside the packaged app (generated cp950 CSV → Parquet → read back → lazy query → read Excel → multi-core transcode → full run of the example recipe: transcode, per-file processing, Combine source files, streaming export) | ✅ Windows x64 (CI, 2 cores: 2 worker processes are still started) and macOS arm64 |
+| Self-test inside the packaged app (generated cp950 CSV → Parquet → read back → lazy query → read Excel → read an XML Spreadsheet (also parsed in parallel) → multi-core transcode → full run of the example recipe: transcode, per-file processing, Combine source files, streaming export) | ✅ Windows x64 (CI, 2 cores: 2 worker processes are still started) and macOS arm64 |
 | Window smoke test (open window, self-test, load the example through the JS bridge, wait for the grid to render 70 rows, close) | ✅ onefile and onedir on macOS arm64; Windows runs in CI |
 | AI skill from the packaged app (`tablade skill`) | ✅ onefile and onedir |
 

@@ -415,3 +415,77 @@ def test_large_file_stream_equals_eager(tmp_path):
         execute(parse_recipe(recipe), tmp_path, output=out, mode=mode)
         outs.append(pl.read_parquet(out))
     assert outs[0].equals(outs[1]) and outs[0].height > 3000  # 含空白列
+
+
+# ── UTF-16、App 實際用的工作程序池 ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-be"])
+def test_utf16_xml_spreadsheet(tmp_path, encoding):
+    utf8 = write_xml_spreadsheet(tmp_path / "a.xls", DATA)
+    text = utf8.read_text(encoding="utf-8").replace('encoding="UTF-8"', 'encoding="UTF-16"')
+    data = text.encode(encoding)
+    if encoding == "utf-16-be":
+        data = b"\xfe\xff" + data
+    (tmp_path / "u.xls").write_bytes(data)
+    assert excel.file_kind(tmp_path / "u.xls") == excel.XML_SHEET
+    assert not xml_sheet.structure(tmp_path / "u.xls").simple  # 不切段，整份解析
+    assert excel.sheet_names(tmp_path / "u.xls") == ["明細", "說明"]
+    for sheet in ("", "*"):
+        got = read(tmp_path / "u.xls", sheet).drop("__source_file")
+        assert got.equals(read(utf8, sheet).drop("__source_file"))
+
+
+@pytest.fixture
+def two_workers(monkeypatch):
+    """App 實際用的共用工作程序池（``_get_pool``）：測試結束時關掉，「開不了」的狀態也還原。"""
+    monkeypatch.setattr(sources, "_workers", lambda: 2)
+    monkeypatch.setattr(sources, "_pool_failed", False)
+    yield
+    sources._shutdown_pool(wait=True)
+
+
+def _big(tmp_path: Path) -> Path:
+    return write_large_xml_spreadsheet(tmp_path / "big.xls", rows=2000, seed=4)
+
+
+def test_shared_pool_is_used_for_large_files(tmp_path, two_workers, monkeypatch):
+    path = _big(tmp_path)
+    single = _frames(sources.prepare_xml_sheet(path, "big.xls"), "big.xls")  # 小於 64 MB：單核心
+    assert sources._pool is None
+    sources.clear_staging()
+    monkeypatch.setattr(sources, "PARALLEL_MIN", 0)
+    prepared = sources.prepare_xml_sheet(path, "big.xls", segment=8192)
+    assert sources._pool is not None and len(prepared.sheets[0].files) > 10
+    assert _frames(prepared, "big.xls")[0].equals(single[0])
+    sources.release_workers()
+    assert sources._pool is None
+
+
+def test_falls_back_to_single_core_when_workers_cannot_start(tmp_path, two_workers, monkeypatch):
+    path = _big(tmp_path)
+    expected = _frames(sources.prepare_xml_sheet(path, "big.xls"), "big.xls")
+    sources.clear_staging()
+
+    def refuse():
+        raise OSError("不讓開新程序")
+
+    monkeypatch.setattr(sources, "_get_pool", refuse)
+    prepared = sources.prepare_xml_sheet(path, "big.xls", parallel_min=0, segment=8192)
+    assert sources._pool_failed and len(prepared.sheets[0].files) == 1
+    assert _frames(prepared, "big.xls")[0].equals(expected[0])
+
+
+def test_falls_back_when_a_worker_dies(tmp_path, two_workers, monkeypatch):
+    path = _big(tmp_path)
+    expected = _frames(sources.prepare_xml_sheet(path, "big.xls"), "big.xls")
+    sources.clear_staging()
+
+    def broken(*_args, **_kwargs):
+        raise sources.PoolUnavailable("工作程序意外結束")
+
+    monkeypatch.setattr(sources, "_xml_parallel", broken)
+    prepared = sources.prepare_xml_sheet(path, "big.xls", parallel_min=0)
+    assert sources._pool_failed  # 這次開著的期間都改用單核心
+    assert _frames(prepared, "big.xls")[0].equals(expected[0])
+    assert not any(p.name.startswith("p") for p in prepared.folder.iterdir())  # 沒有平行的殘檔

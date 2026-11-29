@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import random
+import struct
 import unicodedata
 import zipfile
 import zlib
@@ -392,6 +393,189 @@ def write_excel_export(path: str | Path, n: int = 20, seed: int = 0) -> Path:
     """明細在第一個工作表「明細」，另外有一個「說明」工作表。"""
     rows, _ = excel_export(n, seed)
     return write_xlsx(path, {"明細": rows, "說明": [["這是假資料，只用來測試讀 Excel"]]})
+
+
+# ── 舊式的 .xls（BIFF8，放在 OLE 複合文件裡）與 .ods：只用標準函式庫寫最小的檔 ────────────────
+
+
+def _biff(kind: int, data: bytes = b"") -> bytes:
+    return struct.pack("<HH", kind, len(data)) + data
+
+
+def _biff_string(text: str, wide_length: bool = True) -> bytes:
+    """XLUnicodeString（長度 2 位元組）或 ShortXLUnicodeString（1 位元組），一律存成 UTF-16。"""
+    head = struct.pack("<HB" if wide_length else "<BB", len(text), 1)
+    return head + text.encode("utf-16-le")
+
+
+_XF_CELL, _XF_DATE = 15, 16
+"""格子用的 XF：一般、日期（內建的數字格式 14 是日期，fastexcel 讀成日期）。"""
+
+
+def _biff_sheet(rows: list[list[Cell | bool] | None]) -> bytes:
+    bof = _biff(0x0809, struct.pack("<HHHHII", 0x0600, 0x0010, 0x0DBB, 0x07CC, 0, 0x06))
+    width = max((len(row or []) for row in rows), default=0)
+    out = [bof, _biff(0x0200, struct.pack("<IIHHH", 0, len(rows), 0, width, 0))]
+    for r, row in enumerate(rows):
+        for c, value in enumerate(row or []):
+            if value is None:
+                continue
+            if isinstance(value, bool):  # BOOLERR
+                out.append(_biff(0x0205, struct.pack("<HHHBB", r, c, _XF_CELL, int(value), 0)))
+            elif isinstance(value, date):
+                serial = (value - date(1899, 12, 30)).days
+                out.append(_biff(0x0203, struct.pack("<HHHd", r, c, _XF_DATE, float(serial))))
+            elif isinstance(value, int | float):
+                out.append(_biff(0x0203, struct.pack("<HHHd", r, c, _XF_CELL, float(value))))
+            else:
+                label = struct.pack("<HHH", r, c, _XF_CELL) + _biff_string(str(value))
+                out.append(_biff(0x0204, label))
+    out.append(_biff(0x000A))
+    return b"".join(out)
+
+
+def _biff_workbook(sheets: dict[str, list[list[Cell | bool] | None]]) -> bytes:
+    def xf(font_format: int, flags: int) -> bytes:
+        return _biff(
+            0x00E0, struct.pack("<HHHBBBBIIH", 0, font_format, flags, 0x20, 0, 0, 0, 0, 0, 0x20C0)
+        )
+
+    font = _biff(
+        0x0031,
+        struct.pack("<HHHHHBBBB", 200, 0, 0x7FFF, 400, 0, 0, 0, 0, 0)
+        + _biff_string("Arial", False),
+    )
+    head = [
+        _biff(0x0809, struct.pack("<HHHHII", 0x0600, 0x0005, 0x0DBB, 0x07CC, 0, 0x06)),
+        _biff(0x0042, struct.pack("<H", 1200)),  # CODEPAGE：UTF-16
+        _biff(0x0022, struct.pack("<H", 0)),  # DATEMODE：1900 年起算
+        *[font] * 5,
+        *[xf(0, 0xFFF5)] * 15,  # 樣式用的 XF
+        xf(0, 0x0001),  # _XF_CELL
+        xf(14, 0x0001),  # _XF_DATE：數字格式 14（日期）
+    ]
+    names = list(sheets)
+    streams = [_biff_sheet(sheets[name]) for name in names]
+    eof = _biff(0x000A)
+    position = sum(map(len, head)) + sum(4 + 6 + 2 + 2 * len(n) for n in names) + len(eof)
+    bounds = []
+    for name, stream in zip(names, streams, strict=True):
+        bounds.append(
+            _biff(0x0085, struct.pack("<IBB", position, 0, 0) + _biff_string(name, False))
+        )
+        position += len(stream)
+    return b"".join([*head, *bounds, eof, *streams])
+
+
+def _ole(stream: bytes, name: str = "Workbook") -> bytes:
+    """最小的 OLE 複合文件（版本 3、512 bytes 的 sector）：只有一個 stream，不用 mini stream。"""
+    sector = 512
+    end, fat_mark, free = 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFF
+    stream += b"\0" * max(4096 - len(stream), 0)  # 4096 bytes 以下要放在 mini stream：補到 4096
+    data = stream + b"\0" * (-len(stream) % sector)
+    count = len(data) // sector
+    fat_sectors = 1
+    while count + fat_sectors + 1 > fat_sectors * (sector // 4):
+        fat_sectors += 1
+    if fat_sectors > 109:
+        raise ValueError("太大的 .xls（假資料只寫小檔）")
+    fat = [*range(1, count), end] + [fat_mark] * fat_sectors + [end]
+    fat += [free] * (fat_sectors * (sector // 4) - len(fat))
+    difat = [*range(count, count + fat_sectors)] + [free] * (109 - fat_sectors)
+    header = (
+        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        + bytes(16)
+        + struct.pack("<HHHHH", 0x3E, 3, 0xFFFE, 9, 6)
+        + bytes(6)
+        + struct.pack("<9I", 0, fat_sectors, count + fat_sectors, 0, 4096, end, 0, end, 0)
+        + struct.pack("<109I", *difat)
+    )
+
+    def entry(entry_name: str, kind: int, child: int, start: int, size: int) -> bytes:
+        raw = entry_name.encode("utf-16-le") + b"\0\0" if entry_name else b""
+        return (
+            raw.ljust(64, b"\0")
+            + struct.pack("<HBB", len(raw), kind, 1)
+            + struct.pack("<III", free, free, child)
+            + bytes(16 + 4 + 16)
+            + struct.pack("<III", start, size, 0)
+        )
+
+    directory = (
+        entry("Root Entry", 5, 1, end, 0)
+        + entry(name, 2, free, 0, len(stream))
+        + entry("", 0, free, 0, 0) * 2
+    )
+    return header + data + struct.pack(f"<{len(fat)}I", *fat) + directory
+
+
+def write_xls(path: str | Path, sheets: dict[str, list[list[Cell | bool] | None]]) -> Path:
+    """寫一個最小的舊式 .xls（Excel 97–2003，BIFF8）：格子可以是文字、數字、日期、布林值（格式同 ``write_xlsx``）。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(_ole(_biff_workbook(sheets)))
+    return target
+
+
+def write_ods(path: str | Path, sheets: dict[str, list[list[Cell | bool] | None]]) -> Path:
+    """寫一個最小的 .ods（OpenDocument 試算表）：格子可以是文字、數字、日期、布林值（格式同 ``write_xlsx``）。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    office = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    tables = []
+    for name, rows in sheets.items():
+        lines = []
+        for row in rows:
+            cells = []
+            for value in row or []:
+                if value is None:
+                    cells.append("<table:table-cell/>")
+                    continue
+                if isinstance(value, bool):
+                    attrs = (
+                        f'office:value-type="boolean" office:boolean-value="{str(value).lower()}"'
+                    )
+                elif isinstance(value, date):
+                    attrs = f'office:value-type="date" office:date-value="{value.isoformat()}"'
+                elif isinstance(value, int | float):
+                    attrs = f'office:value-type="float" office:value="{value}"'
+                else:
+                    attrs = 'office:value-type="string"'
+                text = "".join(
+                    f"<text:p>{escape(part)}</text:p>" for part in str(value).split("\n")
+                )
+                cells.append(f"<table:table-cell {attrs}>{text}</table:table-cell>")
+            lines.append(
+                "<table:table-row>"
+                + ("".join(cells) or "<table:table-cell/>")
+                + "</table:table-row>"
+            )
+        tables.append(
+            f'<table:table table:name="{escape(name)}">' + "".join(lines) + "</table:table>"
+        )
+    content = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<office:document-content xmlns:office="{office}" '
+        'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">'
+        "<office:body><office:spreadsheet>"
+        + "".join(tables)
+        + "</office:spreadsheet></office:body>"
+        "</office:document-content>"
+    )
+    mimetype = "application/vnd.oasis.opendocument.spreadsheet"
+    manifest = (
+        '<?xml version="1.0" encoding="UTF-8"?><manifest:manifest '
+        'xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">'
+        f'<manifest:file-entry manifest:full-path="/" manifest:media-type="{mimetype}"/>'
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+        "</manifest:manifest>"
+    )
+    with zipfile.ZipFile(target, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype", date_time=XLSX_TIME), mimetype, zipfile.ZIP_STORED)
+        for member, text in (("META-INF/manifest.xml", manifest), ("content.xml", content)):
+            z.writestr(zipfile.ZipInfo(member, date_time=XLSX_TIME), text, zipfile.ZIP_DEFLATED)
+    return target
 
 
 # ── XML 試算表（SpreadsheetML 2003：有些系統「匯出 Excel」產生的 .xls 其實是這種 XML）──────────

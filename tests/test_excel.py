@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 
 from tablade.engine.run import execute
-from tablade.fixtures import excel_export, write_excel_export, write_xlsx
+from tablade.fixtures import excel_export, write_excel_export, write_ods, write_xls, write_xlsx
 from tablade.ingest import excel
 from tablade.ingest.sources import InputError, peek_columns, scan_parts
 from tablade.recipe.schema import parse_recipe
@@ -251,3 +251,58 @@ def test_all_sheets_in_the_session(tmp_path):
     assert s.find_row(-1, "甲.xlsx", 1, "二月") == 4
     assert s.find_row(-1, "甲.xlsx", 1) == 0
     assert peek_columns(["*.xlsx"], "excel", "auto", tmp_path, "*") == ["A", "B"]
+
+
+# ── 舊式的 .xls 與 .ods（fixtures 只用標準函式庫寫）──────────────────────────────
+
+FORMATS = {
+    "明細": [
+        None,
+        ["門市銷售（假資料）"],
+        [date(2026, 1, 5), "北區門市", 1234.5, 3, "0012"],
+        None,
+        ["", "  前後空白 ", 1.0, None, "第一行\n第二行"],
+    ],
+    "說明": [["只有一格"]],
+}
+
+
+@pytest.mark.parametrize("writer", [write_xls, write_ods])
+def test_xls_and_ods_read_like_xlsx(tmp_path, writer):
+    xlsx = write_xlsx(tmp_path / "a.xlsx", FORMATS)
+    other = writer(tmp_path / f"a.{writer.__name__.removeprefix('write_')}", FORMATS)
+    assert excel.sheet_names(other) == ["明細", "說明"]
+    assert excel.peek_columns(other, "*") == ["A", "B", "C", "D", "E"]
+    for sheet in ("明細", "說明"):
+        expected = excel.read_sheet(xlsx, sheet, "x")
+        assert excel.read_sheet(other, sheet, "x").equals(expected)
+    # 布林值：和 XML 試算表一樣讀成 true／false
+    flags = {"S": [[True, False]]}
+    assert excel.read_sheet(writer(tmp_path / f"b{other.suffix}", flags), "", "x").row(0)[2:] == (
+        "true",
+        "false",
+    )
+
+
+def test_wrong_extensions_are_read_by_content(tmp_path):
+    real_xls = write_xls(tmp_path / "a.xls", FORMATS)
+    shutil.copy(real_xls, tmp_path / "其實是xls.xlsx")
+    write_ods(tmp_path / "其實是ods.xls", FORMATS)
+    expected = excel.read_sheet(real_xls, "明細", "x")
+    for name in ("其實是xls.xlsx", "其實是ods.xls"):
+        assert excel.file_kind(tmp_path / name) in (excel.OLE, excel.ZIP)
+        assert excel.read_sheet(tmp_path / name, "明細", "x").equals(expected)
+    parts, files = scan_parts(["*.xls*"], "excel", "auto", tmp_path, sheet="明細")
+    assert [f.encoding for f in files] == ["excel"] * 3 and len(parts) == 3
+
+
+def test_broken_xls_that_panics_is_reported(tmp_path):
+    # stream 的大小寫成 4096 以下：calamine 會去讀不存在的 mini stream，Rust 那邊 panic
+    data = bytearray(write_xls(tmp_path / "a.xls", FORMATS).read_bytes())
+    entry = len(data) - 512 + 128  # 目錄的第二筆（Workbook）
+    data[entry + 120 : entry + 124] = (100).to_bytes(4, "little")
+    (tmp_path / "壞.xls").write_bytes(bytes(data))
+    with pytest.raises(InputError, match=r"「壞\.xls」不是讀得了的 Excel 檔.*如果檔案有設密碼"):
+        scan_parts(["壞.xls"], "excel", "auto", tmp_path)
+    with pytest.raises(excel.ExcelError, match="不是讀得了的 Excel 檔"):
+        excel.sheet_names(tmp_path / "壞.xls")
