@@ -4,6 +4,7 @@
   「把第一列作為欄位標題」處理。
 - 每一格都讀成文字（和 csv 一樣不猜型別）：數字是儲存格裡的值，不套用顯示格式（顯示成 1,234.50 的格子讀成 1234.5、12% 讀成 0.12），
   沒有時間的日期寫成 2026-01-05，有時間的是 2026-01-05 13:45:00。
+  不是整數的數字取 15 位有效數字（Excel 的精度，``_precise_numbers``），整數照原值。
 - 空白的列也保留（含最上面的），所以 ``__line_no`` 就是 Excel 的列號。
 - Excel 檔不能串流讀：整張工作表會讀進記憶體（Excel 本身最多約 104 萬列）。
   例外是 XML 試算表（``xml_sheet.py``）：一邊解析一邊寫成暫存的 Parquet（``sources.prepare_xml_sheet``）。
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+from decimal import Decimal
 from pathlib import Path
 
 import polars as pl
@@ -223,13 +225,62 @@ def _sheet(path: Path, sheet: str, name: str, n_rows: int | None = None):
         raise missing_sheet(name, sheet, names)
     if not names:
         raise no_sheets(name)
+    return reader, _load(reader, path, sheet, name, dtypes="string", n_rows=n_rows)
+
+
+def _load(reader, path: Path, sheet: str, name: str, **options):
     # header_row=None：每一列都是資料；skip_rows=0：連最上面的空白列也保留，列號才對得上
     try:
-        return reader.load_sheet(
-            sheet or 0, header_row=None, dtypes="string", skip_rows=0, n_rows=n_rows
-        )
+        return reader.load_sheet(sheet or 0, header_row=None, skip_rows=0, **options)
     except BaseException as err:
         raise _unreadable(err, name, file_kind(path)) from None
+
+
+FASTEXCEL_NUMBER = r"^-?(0|[1-9][0-9]*)(\.[0-9]{0,8}[1-9])?$"
+"""fastexcel 把數字轉成文字的樣子：小數固定四捨五入到 9 位、去掉後面的 0，不用科學記號。"""
+_SAFE_INTEGER = float(1 << 53)
+
+
+def number_text(value: float) -> str:
+    """不是整數的數字 → 15 位有效數字（Excel 本身的精度、畫面上看到的位數），不用科學記號。"""
+    text = format(value, ".15g")
+    return format(Decimal(text), "f") if "e" in text else text
+
+
+def _precise_numbers(
+    reader, path: Path, sheet: str, name: str, frame: pl.DataFrame
+) -> pl.DataFrame:
+    """fastexcel 的 ``dtypes="string"`` 把數字四捨五入到小數 9 位：1/3 讀成 0.333333333、1e-20 讀成 0，
+    百萬以上帶小數的金額常多出二進位的尾巴（98765432.1 讀成 98765432.099999994）。
+
+    長得像那種寫法的格子，再用數字讀一次（只讀有這種格子的欄）：不是整數的改成 15 位有效數字。
+    整數照 fastexcel 的寫法（精確的值，16 位以上的編號也不會少位數）；``-0`` 寫成 ``0``。
+    文字格不受影響：用數字讀時文字格是空值，或是文字本身就是 15 位以內的數字（改寫後一樣）；
+    只有超過 15 位有效數字、帶小數點的文字（例如 ``1234567890123456.5``）分不出來，會被當成數字。
+    """
+    looks = {c: frame[c].str.contains(FASTEXCEL_NUMBER).fill_null(False) for c in frame.columns}
+    needed = [c for c, mask in looks.items() if mask.any()]
+    if not needed:
+        return frame
+    floats = _load(reader, path, sheet, name, dtypes="float", use_columns=needed).to_polars()
+    if floats.columns != needed or floats.height != frame.height:  # 不會發生；對不上就照原樣
+        return frame
+    texts: dict[float, str] = {}
+    fixed = []
+    for column in needed:
+        values, text = floats[column], frame[column]
+        mask = looks[column] & values.is_not_null()
+        fraction = (mask & (values != values.floor())).arg_true()
+        if len(fraction):
+            new = []
+            for v in values.gather(fraction).to_list():
+                if v not in texts:
+                    texts[v] = number_text(v)
+                new.append(texts[v])
+            text = text.scatter(fraction, new)
+        text = text.scatter((mask & (text == "-0")).arg_true(), "0")
+        fixed.append(text)
+    return frame.with_columns(fixed)
 
 
 def sha256(path: Path) -> str:
@@ -245,7 +296,8 @@ def read_sheet(path: Path, sheet: str, name: str, with_sheet: bool = False) -> p
 
     ``with_sheet`` 時多一個 ``__sheet`` 系統欄位（讀全部工作表時用）。
     """
-    frame = _sheet(path, sheet, name).to_polars()
+    reader, loaded = _sheet(path, sheet, name)
+    frame = _precise_numbers(reader, path, sheet, name, loaded.to_polars())
     columns = [column_letter(i) for i in range(frame.width)]
     frame = frame.rename(dict(zip(frame.columns, columns, strict=True)))
     # 沒有時間的日期不要帶「 00:00:00」
@@ -275,5 +327,5 @@ def peek_columns(path: Path, sheet: str) -> list[str]:
                 raise missing_sheet(path.name, sheet, names)
         return [column_letter(i) for i in range(xml_sheet.peek_width(path, targets))]
     sheets = sheet_names(path) if sheet == ALL_SHEETS else [sheet]
-    width = max((_sheet(path, s, path.name, n_rows=1).width for s in sheets), default=0)
+    width = max((_sheet(path, s, path.name, n_rows=1)[1].width for s in sheets), default=0)
     return [column_letter(i) for i in range(width)]

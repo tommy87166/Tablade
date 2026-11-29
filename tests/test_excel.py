@@ -9,7 +9,14 @@ import polars as pl
 import pytest
 
 from tablade.engine.run import execute
-from tablade.fixtures import excel_export, write_excel_export, write_ods, write_xls, write_xlsx
+from tablade.fixtures import (
+    excel_export,
+    write_excel_export,
+    write_ods,
+    write_xls,
+    write_xlsx,
+    write_xml_spreadsheet,
+)
 from tablade.ingest import excel
 from tablade.ingest.sources import InputError, peek_columns, scan_parts
 from tablade.recipe.schema import parse_recipe
@@ -306,3 +313,68 @@ def test_broken_xls_that_panics_is_reported(tmp_path):
         scan_parts(["壞.xls"], "excel", "auto", tmp_path)
     with pytest.raises(excel.ExcelError, match="不是讀得了的 Excel 檔"):
         excel.sheet_names(tmp_path / "壞.xls")
+
+
+# ── 數字：不是整數的取 15 位有效數字（fastexcel 自己只留小數 9 位）──────────────
+
+NUMBERS = [
+    (1 / 3, "0.333333333333333"),  # fastexcel：0.333333333
+    (1e-20, "0.00000000000000000001"),  # fastexcel：0
+    (-1e-12, "-0.000000000001"),  # fastexcel：-0
+    (98765432.1, "98765432.1"),  # fastexcel：98765432.099999994
+    (50000000.05, "50000000.05"),  # fastexcel：50000000.049999997
+    (12345678901234.56, "12345678901234.6"),  # fastexcel：12345678901234.560546875
+    (0.1 + 0.2, "0.3"),  # 公式算出來的 0.30000000000000004，Excel 也顯示 0.3
+    (5.999999999999999, "6"),
+    (1500000000000000.5, "1500000000000000"),
+    (1.5, "1.5"),
+    (42, "42"),
+    (-0.0, "0"),
+    (1234567890123456, "1234567890123456"),  # 整數照原值：16 位的編號不會少位數
+    # 文字格照原樣（就算長得像數字）
+    ("00123", "00123"),
+    ("1.10", "1.10"),
+    ("0.3333333333333333", "0.3333333333333333"),
+    ("12345678901234567", "12345678901234567"),
+    ("1e3", "1e3"),
+    (date(2026, 1, 5), "2026-01-05"),
+    (None, None),
+]
+
+
+@pytest.mark.parametrize("writer", [write_xlsx, write_xls, write_ods])
+def test_numbers_are_read_with_15_significant_digits(tmp_path, writer):
+    rows = [[value, "文字"] for value, _ in NUMBERS]
+    path = writer(tmp_path / f"n.{writer.__name__.removeprefix('write_')}", {"S": rows})
+    frame = excel.read_sheet(path, "S", path.name)
+    assert frame["A"].to_list() == [text for _, text in NUMBERS]
+    assert frame["B"].to_list() == ["文字"] * len(NUMBERS)
+
+
+def test_large_amounts_match_xml_spreadsheets(tmp_path):
+    amounts = {
+        "S": [[n * 1000003 + c / 100, f"{c:02d}"] for n in range(1, 400) for c in (1, 5, 99)]
+    }
+    xlsx = excel.read_sheet(write_xlsx(tmp_path / "a.xlsx", amounts), "S", "x")
+    write_xml_spreadsheet(tmp_path / "a.xls", amounts)
+    xml = scan_parts(["a.xls"], "excel", "auto", tmp_path, sheet="S")[0][0][1]
+    assert xml.collect().drop("__source_file").equals(xlsx.drop("__source_file"))
+    assert xlsx["A"].str.len_chars().max() <= 12  # 沒有二進位的尾巴
+
+
+def test_text_only_columns_are_not_read_twice(tmp_path, monkeypatch):
+    path = write_xlsx(tmp_path / "t.xlsx", {"S": [["門市", "備註"], ["北區", 1.25], ["南區", "x"]]})
+    loads = []
+    original = excel._load
+
+    def spy(reader, path, sheet, name, **options):
+        loads.append((options["dtypes"], options.get("use_columns")))
+        return original(reader, path, sheet, name, **options)
+
+    monkeypatch.setattr(excel, "_load", spy)
+    assert excel.read_sheet(path, "S", "t.xlsx")["B"].to_list() == ["備註", "1.25", "x"]
+    assert loads == [("string", None), ("float", ["__UNNAMED__1"])]
+    loads.clear()
+    write_xlsx(path, {"S": [["門市", "備註"], ["北區", "x"]]})
+    excel.read_sheet(path, "S", "t.xlsx")
+    assert loads == [("string", None)]
