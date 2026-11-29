@@ -860,6 +860,17 @@ def sheet_names(path: Path) -> list[str]:
     return _names[key]
 
 
+def known_sheet_names(path: Path) -> list[str] | None:
+    """掃描過的檔的工作表名稱；還沒掃描過（或檔案換了）時回傳 None，不掃描（開啟 Recipe 時畫面要馬上出來）。"""
+    key = _key(path)
+    if key in _names:
+        return _names[key]
+    found = _structures.get(key)
+    if found is not None and found.simple:
+        return sheet_names(path)
+    return None
+
+
 PEEK_BYTES = 4 << 20
 """peek 只解析每個工作表開頭的這麼多 bytes 來看有幾欄（檢查欄位引用用）。"""
 

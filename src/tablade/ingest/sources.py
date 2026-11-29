@@ -2376,6 +2376,17 @@ def prepare_xml_sheet(
     return prepared
 
 
+def known_xml_sheet_names(path: Path) -> list[str] | None:
+    """XML 試算表的工作表名稱，只看已經掃描或讀過的（不整份掃描）；還不知道時回傳 None。"""
+    names = xml_sheet.known_sheet_names(path)
+    if names is not None:
+        return names
+    stat = path.stat()
+    with _lock:
+        prepared = _xml_cache.get((str(path.resolve()), stat.st_size, stat.st_mtime_ns))
+    return [s.name for s in prepared.sheets] if prepared is not None else None
+
+
 def _xml_frame(sheet: XmlSheet, name: str, with_sheet: bool) -> pl.LazyFrame:
     """一個工作表的 LazyFrame：欄位和 ``excel.read_sheet`` 一樣。"""
     columns = [excel.column_letter(i) for i in range(sheet.width)]
@@ -2619,8 +2630,12 @@ def peek_columns(
     base_dir: Path,
     sheet: str = "",
     members: str = "",
+    quick: bool = False,
 ) -> list[str] | None:
     """不讀整個檔案，只取得 input 的資料欄位（給驗證器檢查欄位引用）。
+
+    ``quick`` 時 Excel、XML 試算表不讀內容（只看檔案的種類、xlsx 等打開活頁簿看工作表在不在），
+    回傳 None（不檢查欄位引用；開啟 Recipe 用，docs/open-recipe-plan.md）。
 
     每個檔都看（只讀標題列），欄位取聯集、依第一次出現的順序：引擎讀多個檔時也是對齊成同一組欄位，
     缺的欄是空值（DESIGN.md §5.3）。檔案太多（``PEEK_MAX_FILES``、Excel 是 ``PEEK_MAX_EXCEL``）時
@@ -2639,13 +2654,20 @@ def peek_columns(
     if len(paths) > (PEEK_MAX_EXCEL if reader == "excel" else PEEK_MAX_FILES):
         return None
     seen: dict[str, None] = {}
+    unknown = False
     for path in paths:
-        seen.update(dict.fromkeys(_peek_one(path, reader, encoding, sheet)))
-    return list(seen)
+        found = _peek_one(path, reader, encoding, sheet, quick)
+        if found is None:
+            unknown = True  # 還是看完每個檔：找不到工作表、不是 Excel 這類錯誤照樣報
+            continue
+        seen.update(dict.fromkeys(found))
+    return None if unknown else list(seen)
 
 
-def _peek_one(path: Path, reader: str, encoding: str, sheet: str) -> list[str]:
-    """一個檔的資料欄位（只讀標題列）。"""
+def _peek_one(
+    path: Path, reader: str, encoding: str, sheet: str, quick: bool = False
+) -> list[str] | None:
+    """一個檔的資料欄位（只讀標題列）；``quick`` 時 Excel、XML 試算表回傳 None（不讀內容）。"""
     if reader == "parquet":
         try:
             return list(parquet_names(pl.read_parquet_schema(path).keys()).values())
@@ -2657,7 +2679,14 @@ def _peek_one(path: Path, reader: str, encoding: str, sheet: str) -> list[str]:
                 )
             ) from None
     if reader == "excel":
-        if excel.file_kind(path) in excel.FASTEXCEL_KINDS:
+        kind = excel.file_kind(path)  # 只讀開頭 64 KB
+        if quick:
+            try:
+                _check_sheet_quickly(path, kind, sheet)
+            except excel.ExcelError as err:
+                raise InputError(str(err)) from None
+            return None
+        if kind in excel.FASTEXCEL_KINDS:
             # calamine 只看第一列也要讀完整張表：走同一個暫存與快取（大檔在工作程序裡讀，之後載入不用再讀）
             book = prepare_excel(path, path.name, sheet).workbook
             width = max((one.width for one in book.sheets), default=0)
@@ -2671,6 +2700,20 @@ def _peek_one(path: Path, reader: str, encoding: str, sheet: str) -> list[str]:
     text = _lenient(head) if encoding == "auto" else head.decode(encoding, errors="replace")
     text = text.removeprefix("﻿")
     return pl.read_csv(io.StringIO(text + "\n"), infer_schema=False).columns if text else []
+
+
+def _check_sheet_quickly(path: Path, kind: str, sheet: str) -> None:
+    """不讀內容的檢查：不是 Excel 的檔照樣報錯；xlsx、xls、ods 打開活頁簿看工作表在不在（很快）；
+    XML 試算表要整份掃描才知道有哪些工作表，不看（「載入資料及預覽」時再報）。"""
+    if kind == excel.XML_SHEET:
+        return
+    if kind not in excel.FASTEXCEL_KINDS:
+        raise excel.kind_error(kind, path.name)
+    names = excel.sheet_names(path)
+    if not names:
+        raise excel.no_sheets(path.name)
+    if sheet and sheet != excel.ALL_SHEETS and sheet not in names:
+        raise excel.missing_sheet(path.name, sheet, names)
 
 
 def _lenient(raw: bytes) -> str:

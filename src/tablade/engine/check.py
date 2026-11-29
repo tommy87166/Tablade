@@ -42,9 +42,12 @@ def _issue(path: str, error: str, severity: str = "error") -> dict[str, Any]:
 
 
 def _peek_stages(
-    data: dict[str, Any], base_dir: Path, dry_run: bool
+    data: dict[str, Any], base_dir: Path, dry_run: bool, quick: bool = False
 ) -> tuple[dict[str, list[str]], list[dict[str, Any]]]:
-    """每個讀實際檔的階段有哪些欄位（每個檔只讀標題列、取聯集，給驗證器檢查欄位引用）。"""
+    """每個讀實際檔的階段有哪些欄位（每個檔只讀標題列、取聯集，給驗證器檢查欄位引用）。
+
+    ``quick`` 時不讀 Excel、XML 試算表的內容（開啟 Recipe 用，docs/open-recipe-plan.md）：那種階段不檢查欄位引用。
+    """
     columns: dict[str, list[str]] = {}
     extra: list[dict[str, Any]] = []
     stages = data.get("stages")
@@ -66,6 +69,7 @@ def _peek_stages(
                 base_dir,
                 source.get("sheet", "") if isinstance(source.get("sheet"), str) else "",
                 members=source.get("members", "") if isinstance(source.get("members"), str) else "",
+                quick=quick,
             )
         except (InputError, DecodeError, LookupError) as err:
             path = f"stages[{si}].input.files"
@@ -84,8 +88,15 @@ def _step_path(recipe: Recipe, step_id: str) -> str:
     return "stages"
 
 
-def check_recipe(data: dict[str, Any], base_dir: Path, *, dry_run: bool = False) -> CheckResult:
-    input_columns, extra = _peek_stages(data, base_dir, dry_run)
+def check_recipe(
+    data: dict[str, Any], base_dir: Path, *, dry_run: bool = False, quick: bool = False
+) -> CheckResult:
+    """驗證器 → pydantic →（``dry_run``）用真實資料試跑。
+
+    ``quick``：開啟 Recipe 時用，不讀 Excel、XML 試算表的內容（整張讀完要好幾秒，畫面會出不來）；
+    那些階段的欄位引用等「載入資料及預覽」時再檢查。和 ``dry_run`` 一起傳時以 ``dry_run`` 為準（試跑本來就要讀檔）。
+    """
+    input_columns, extra = _peek_stages(data, base_dir, dry_run, quick and not dry_run)
     issues = validate(data, build_spec(), input_columns) + extra
     result = CheckResult(issues)
     if not result.ok:

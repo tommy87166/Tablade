@@ -365,11 +365,19 @@ export function InputPanel({ state, onAddFiles, onAddEntry, onRemove, onInput }:
                 </SelectItem>
                 {[...new Set([...input.sheets, ...(input.sheet && input.sheet !== ALL_SHEETS ? [input.sheet] : [])])].map((name) => (
                   <SelectItem key={name} value={name}>
-                    {input.sheets.includes(name) ? name : tr(`${name}（找不到）`, `${name} (not found)`)}
+                    {input.sheets.includes(name) || input.sheets_pending ? name : tr(`${name}（找不到）`, `${name} (not found)`)}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            {input.sheets_pending ? (
+              <p className="text-xs text-muted-foreground">
+                {tr(
+                  'XML 試算表要讀過整個檔才知道有哪些工作表：按「載入資料及預覽」後列出。',
+                  'An XML Spreadsheet has to be read in full to list its sheets: they appear after “Load & preview”.',
+                )}
+              </p>
+            ) : null}
             <p className="text-xs text-muted-foreground">
               {tr(
                 '欄名是 A、B、C…，行號是 Excel 的列號；每一格都讀成文字。',

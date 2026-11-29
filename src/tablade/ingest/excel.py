@@ -201,11 +201,22 @@ def _unreadable(err: BaseException, name: str, kind: str) -> BaseException:
     )
 
 
+_names_cache: dict[tuple[str, int, int], list[str]] = {}
+
+
 def sheet_names(path: Path) -> list[str]:
+    """工作表的名稱。xlsx 等依（路徑、大小、修改時間）快取：開啟 Recipe 的檢查與「工作表」選單共用
+    （共用字串很多的大檔，打開活頁簿要將近 1 秒）。"""
     kind = file_kind(path)
     if kind == XML_SHEET:
         return _xml_names(path)
-    return list(_reader(path, path.name, kind).sheet_names)
+    st = path.stat()
+    key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    if key not in _names_cache:
+        if len(_names_cache) >= 64:
+            _names_cache.clear()
+        _names_cache[key] = list(_reader(path, path.name, kind).sheet_names)
+    return list(_names_cache[key])
 
 
 def _xml_names(path: Path) -> list[str]:

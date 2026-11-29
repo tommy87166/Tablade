@@ -333,8 +333,11 @@ def test_session_shows_xml_spreadsheet(tmp_path):
     s.new(tmp_path / "x.recipe.json")
     s.add_files([tmp_path / "明細.xls"])
     s.set_input({"reader": "excel"})
-    assert s.state()["input"]["sheets"] == ["明細", "說明"]
+    # 工作表要整份掃描才知道：還沒載入前不列出（畫面不等），載入後才有（docs/open-recipe-plan.md）
+    assert s.state()["input"]["sheets"] == [] and s.state()["input"]["sheets_pending"]
     s.load_data()
+    assert s.state()["input"]["sheets"] == ["明細", "說明"]
+    assert not s.state()["input"]["sheets_pending"]
     state = s.state()["input"]
     assert state["columns"] == ["A", "B", "C", "D", "E", "F"]
     assert [f["encoding"] for f in state["sources"]] == ["excel-xml"]

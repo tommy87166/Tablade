@@ -52,7 +52,7 @@ from .engine.run import (
 from .export.outputs import OutputError, default_output_name, log_dir, plan_outputs, resolve_outputs
 from .i18n import LANGS, localize_schema, plural, set_lang, t
 from .ingest.encoding import DecodeError
-from .ingest.excel import ExcelError, is_excel, sheet_names
+from .ingest.excel import XML_SHEET, ExcelError, file_kind, is_excel, sheet_names
 from .ingest.sources import (
     InputError,
     Progress,
@@ -62,6 +62,7 @@ from .ingest.sources import (
     concat,
     expand,
     file_warnings,
+    known_xml_sheet_names,
     line_break_hint,
     release_workers,
     sample,
@@ -645,7 +646,8 @@ class Session:
                 raise RecipeError(
                     [{"path": "(Recipe)", "error": old_format(), "severity": "error"}]
                 )
-            result = check_recipe(data, path.parent)
+            # 快速模式：不讀 Excel、XML 試算表的內容，畫面才不會等好幾秒（docs/open-recipe-plan.md）
+            result = check_recipe(data, path.parent, quick=True)
             if any(i["path"] == "tablade_recipe" for i in result.issues):
                 raise RecipeError([i for i in result.issues if i["path"] == "tablade_recipe"])
             raw = data.get("stages") if isinstance(data.get("stages"), list) else []
@@ -1142,10 +1144,14 @@ class Session:
 
     # ── 載入資料 ─────────────────────────────────────────────
 
-    def _sheet_names(self) -> list[str]:
-        """讀取方式是 Excel 時，第一個 Excel 檔有哪些工作表（給「工作表」選單；依檔案快取）。"""
+    def _sheet_names(self) -> tuple[list[str], bool]:
+        """讀取方式是 Excel 時，第一個 Excel 檔有哪些工作表（給「工作表」選單；依檔案快取）。
+
+        回傳（名稱, 是不是還不知道）：XML 試算表要整份掃描才知道有哪些工作表，還沒掃描、讀過時不掃描
+        （開啟 Recipe、加入檔案時畫面才不會等），回傳（[], True）；按「載入資料及預覽」後就知道了。
+        """
         if self.input.get("reader") != "excel" or not self.base_dir:
-            return []
+            return [], False
         for entry in self.input["files"]:
             for path in expand(entry, self.base_dir):
                 if not is_excel(path):
@@ -1154,11 +1160,17 @@ class Session:
                     st = path.stat()
                     key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
                     if key not in self._sheets:
-                        self._sheets = {key: sheet_names(path)}
-                    return self._sheets[key]
+                        if file_kind(path) == XML_SHEET:
+                            names = known_xml_sheet_names(path)
+                            if names is None:
+                                return [], True
+                        else:
+                            names = sheet_names(path)
+                        self._sheets = {key: names}
+                    return self._sheets[key], False
                 except (OSError, ExcelError):
-                    return []
-        return []
+                    return [], False
+        return [], False
 
     def _forget_keys(self) -> None:
         """一次呼叫結束：忘掉這次記住的檔案指紋（下一次呼叫重新檢查檔案有沒有變）。"""
@@ -1817,7 +1829,7 @@ class Session:
                 },
                 "input": {
                     **{k: v for k, v in self.input.items()},
-                    "sheets": self._sheet_names(),
+                    **dict(zip(("sheets", "sheets_pending"), self._sheet_names(), strict=True)),
                     "entries": entries,
                     "earlier": [st["name"] for st in self.stages[: self.current]],
                     "can_load": any(

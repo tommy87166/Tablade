@@ -318,6 +318,8 @@ export interface ViewState {
     sheet: string
     /** 讀取方式是 Excel 時，第一個 Excel 檔有哪些工作表 */
     sheets: string[]
+    /** 第一個 Excel 檔是 XML 試算表、還沒掃描過：還不知道有哪些工作表（按「載入資料及預覽」後才列出） */
+    sheets_pending: boolean
     error: string | null
     /** 預覽用的列數（大檔時是樣本的列數） */
     rows: number | null
