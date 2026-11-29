@@ -444,6 +444,14 @@ def _new_expat(parser: _Parser, name: str) -> expat.XMLParserType:
     return p
 
 
+def _release(parser: _Parser) -> None:
+    """解析完拆掉 ``_Parser`` ↔ expat 的循環參照（expat 的 handler 是 ``_Parser`` 的方法）。
+
+    不拆的話要等完整的垃圾回收才放掉，每個 expat 解析器留著約 2 MB 的緩衝區：工作程序每解析一段就多一個，
+    記憶體跟著段數一直往上（2.5 GB 的檔，8 個工作程序合計多約 170 MB）。"""
+    parser.expat = None
+
+
 def _syntax_error(name: str, err: expat.ExpatError) -> XmlSheetError:
     reason = expat.ErrorString(err.code) if err.code is not None else str(err)
     return XmlSheetError(
@@ -502,6 +510,8 @@ def parse_document(
         if parser.writer is not None:
             parser.writer.abort()
         raise
+    finally:
+        _release(parser)
     if not parser.root_checked:
         raise XmlSheetError(t(f"「{name}」是空的 XML", f'"{name}" is an empty XML file'))
     return parser.sheets
@@ -529,6 +539,8 @@ def parse_segment(job: SegmentJob) -> SheetResult | str:
         if parser.writer is not None:
             parser.writer.abort()
         return str(err)
+    finally:
+        _release(parser)
     if parser.saw_markup:
         return "comment, CDATA or processing instruction in the table"
     if len(parser.sheets) != 1:

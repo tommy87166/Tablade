@@ -489,3 +489,37 @@ def test_falls_back_when_a_worker_dies(tmp_path, two_workers, monkeypatch):
     assert sources._pool_failed  # 這次開著的期間都改用單核心
     assert _frames(prepared, "big.xls")[0].equals(expected[0])
     assert not any(p.name.startswith("p") for p in prepared.folder.iterdir())  # 沒有平行的殘檔
+
+
+# ── 解析完的 expat 解析器要馬上放掉（工作程序的記憶體不會跟著段數往上）────────────
+
+
+def _live_parsers() -> int:
+    import gc
+
+    return sum(isinstance(o, xml_sheet._Parser) for o in gc.get_objects())
+
+
+def test_parsers_are_freed_without_garbage_collection(tmp_path):
+    import gc
+
+    rows = [[f"r{r}c{c}" for c in range(4)] for r in range(300)]
+    path = write_xml_spreadsheet(tmp_path / "s.xls", {"S": rows})
+    bad = tmp_path / "bad.xml"
+    bad.write_text(path.read_text(encoding="utf-8")[:-40], encoding="utf-8")
+    found = xml_sheet.structure(path)
+    span = found.sheets[0]
+    bounds = xml_sheet.cuts(path, span, 2048)
+    assert len(bounds) > 5
+    gc.collect()
+    gc.disable()  # 有循環參照的話，關掉垃圾回收就放不掉
+    try:
+        for j in range(len(bounds) - 1):
+            job = (str(path), bounds[j], bounds[j + 1], found.head(span), found.tail(span), None)
+            assert isinstance(xml_sheet.parse_segment(job), xml_sheet.SheetResult)
+        xml_sheet.parse_document(path, path.name, None)
+        with pytest.raises(xml_sheet.XmlSheetError):
+            xml_sheet.parse_document(bad, bad.name, None)
+        assert _live_parsers() == 0
+    finally:
+        gc.enable()
