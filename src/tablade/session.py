@@ -468,8 +468,9 @@ class Session:
         self._computed: dict[str, list[_Computed]] = {}
         self._inputs: dict[str, tuple[str, pl.DataFrame]] = {}
         """讀前面階段輸出的階段：接好的輸入（依前面階段結果的指紋快取）。"""
-        self._full: dict[str, tuple[str, pl.DataFrame]] = {}
-        """「完整跑一次」的結果：{階段: (樣本結果的指紋, 完整的結果)}；樣本結果變了就不用。"""
+        self._full: dict[str, tuple[str, Path, int]] = {}
+        """「完整跑一次」的結果：{階段: (樣本結果的指紋, 暫存的 Parquet, 列數)}；樣本結果變了就不用。
+        結果留在暫存檔、不讀進記憶體（docs/excel-staging-plan.md 第 8 項）：結合的右表用 ``scan_parquet`` 讀。"""
         self._exports: dict[str, dict[str, Any]] = {}
         """「處理並匯出資料」寫出的檔（完整模式）：{階段: {key, path, rows, input_rows, time, warnings…}}。
         這個階段和它往上用到的階段的設定或檔案變了就不用（回到抽樣模式）；只記在這次 App 開著的期間。"""
@@ -547,7 +548,9 @@ class Session:
         keep = {st["uid"] for st in self.stages}
         for snap in self._undo[-1:] + self._redo[-1:]:
             keep |= {st["uid"] for st in snap["stages"]}
-        for cache in (self._sources, self._computed, self._inputs, self._full, self._exports):
+        for uid in [uid for uid in self._full if uid not in keep]:
+            self._full.pop(uid)[1].unlink(missing_ok=True)
+        for cache in (self._sources, self._computed, self._inputs, self._exports):
             for uid in [uid for uid in cache if uid not in keep]:
                 del cache[uid]  # type: ignore[attr-defined]
         self._stale &= keep
@@ -1419,7 +1422,7 @@ class Session:
             ref = raw.get(field_name)
             index = self._stage_index(ref, si) if isinstance(ref, str) else None
             if index is not None:
-                refs[ref] = self._stage_result(index)
+                refs[ref] = self._ref_result(index)
         return refs
 
     def _kept_steps(self, si: int) -> set[int]:
@@ -1481,10 +1484,24 @@ class Session:
             key, sampled = computed[last].key, computed[last].sampled
         if frame is None:
             return None, "", sampled, False
-        full = self._full.get(self.stages[si]["uid"])
-        if sampled and full and full[0] == key:
-            return full[1], f"{key}:full", False, True
-        return frame, key, sampled, False
+        return frame, key, sampled, sampled and self._full_result(si, key) is not None
+
+    def _full_result(self, si: int, key: str | None = None) -> tuple[Path, int] | None:
+        """第 si 個階段「完整跑一次」的結果（暫存檔, 列數）；樣本結果變了（``key`` 對不上）或檔案不在時是 None。"""
+        if key is None:
+            key = self._stage_result(si)[1]
+        entry = self._full.get(self.stages[si]["uid"])
+        if entry is None or entry[0] != key or not entry[1].exists():
+            return None
+        return entry[1], entry[2]
+
+    def _ref_result(self, si: int) -> tuple[Any, ...]:
+        """被結合的階段（右表）：「完整跑一次」過的用完整的結果（串流讀暫存檔），其他和 ``_stage_result`` 一樣。"""
+        frame, key, sampled, full = self._stage_result(si)
+        if full:
+            path, _ = self._full_result(si, key)  # type: ignore[misc]
+            return pl.scan_parquet(path), f"{key}:full", False, True
+        return frame, key, sampled, full
 
     def _model(self, raw: dict[str, Any], item: _Computed) -> Step | None:
         cls = _safe_get(raw.get("type"))
@@ -1528,8 +1545,8 @@ class Session:
         with self._lock:
             self._check_stage(index)
             base = self.require_loaded()
-            frame, key, sampled, _ = self._stage_result(index)
-            if frame is None or not sampled:
+            frame, key, sampled, full = self._stage_result(index)
+            if frame is None or not sampled or full:
                 return
             data = self.recipe_dict()
             data["stages"] = [data["stages"][i] for i in self._upstream(index)]
@@ -1541,10 +1558,17 @@ class Session:
                 execute(
                     parse_recipe(data), base, output=target, mode="stream", progress=self.progress
                 )
-                self._full[self.stages[index]["uid"]] = (key, pl.read_parquet(target))
-            finally:
+                rows = pl.scan_parquet(target).select(pl.len()).collect().item()
+            except BaseException:
                 target.unlink(missing_ok=True)
+                raise
+            finally:
                 release_workers()
+            # 結果留在暫存檔（不讀進記憶體）；同一個階段之前的結果刪掉
+            old = self._full.get(self.stages[index]["uid"])
+            if old is not None:
+                old[1].unlink(missing_ok=True)
+            self._full[self.stages[index]["uid"]] = (key, target, rows)
 
     # ── 給前端的畫面狀態 ─────────────────────────────────────────
 
@@ -1554,6 +1578,7 @@ class Session:
         planned = self._outputs()
         for i, stage in enumerate(self.stages):
             frame, _, sampled, full = self._stage_result(i)
+            full_result = self._full_result(i) if full else None
             computed = self._computed.get(stage["uid"], [])
             error = any(c.errors or c.run_error for c in computed) or bool(self._stage_input(i)[3])
             status = "error" if error else ("ok" if frame is not None else "waiting")
@@ -1565,9 +1590,11 @@ class Session:
                     "last": i == len(self.stages) - 1,
                     "status": status,
                     "status_text": self._stage_status_text(i, status, frame, computed, out),
-                    "rows": frame.height if frame is not None else None,
+                    "rows": full_result[1]
+                    if full_result is not None
+                    else (frame.height if frame is not None else None),
                     "columns": _data_columns(frame) if frame is not None else None,
-                    "sampled": sampled,
+                    "sampled": sampled and not full,
                     "full": full,
                     "uses": list(dict.fromkeys(ref for ref, _ in stage_refs(stage))),
                     "output_file": stage.get("output_file", ""),
@@ -1588,10 +1615,9 @@ class Session:
         """階段面板圓點的說明（滑鼠移上去）：已算出結果、哪一步有錯、為什麼還沒有結果。"""
         stage = self.stages[index]
         if status == "ok" and frame is not None:
-            return t(
-                f"已算出結果：{frame.height:,} 列",
-                f"Result ready: {plural(frame.height, 'row', 'rows')}",
-            )
+            full = self._full_result(index)  # 完整跑一次過：完整的列數
+            rows = full[1] if full is not None else frame.height
+            return t(f"已算出結果：{rows:,} 列", f"Result ready: {plural(rows, 'row', 'rows')}")
         if status == "error":
             first = next((k for k, c in enumerate(computed) if c.errors or c.run_error), None)
             return (
@@ -1860,7 +1886,8 @@ class Session:
         - 結合的另一張表是樣本的步驟（``ref`` 是另一張表）：對不到的鍵在完整的另一張表裡可能有
 
         目前階段算到第 upto 步（含）；往上讀到、結合到、結果還是樣本的階段，它的步驟也算。
-        資料不大或已經「完整跑一次」的階段不算，也不再往上找（它的結果是完整的）。
+        資料不大的階段不算，也不再往上找；只被結合、已經「完整跑一次」的階段也是（結合用完整的結果）。
+        讀進來的階段完整跑一次過還是算：後面的階段用的是它的樣本（docs/excel-staging-plan.md 第 8 項）。
         """
         found, todo = set(), [self.current]
         while todo:
@@ -1868,9 +1895,14 @@ class Session:
             if si in found:
                 continue
             found.add(si)
+            source = self.stages[si]["input"]
+            read = set(source.get("stages") or []) if source.get("reader") == "stages" else set()
             for ref in self._used_stages(si, upto if si == self.current else None):
                 j = self._stage_index(ref, si)
-                if j is not None and self._stage_result(j)[2]:
+                # 讀進來的階段用樣本；只被結合的階段完整跑一次過時用完整的結果，不再往上找
+                if j is not None and (
+                    self._stage_result(j)[2] if ref in read else self._ref_result(j)[2]
+                ):
                     todo.append(j)
         whole: list[dict[str, Any]] = []
         refs: list[dict[str, Any]] = []
@@ -1888,7 +1920,7 @@ class Session:
                 for field_name in step_ref_fields(raw):
                     ref = raw.get(field_name)
                     j = self._stage_index(ref, si) if isinstance(ref, str) else None
-                    if j is not None and self._stage_result(j)[2]:
+                    if j is not None and self._ref_result(j)[2]:
                         refs.append(
                             {
                                 "stage": name,

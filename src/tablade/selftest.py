@@ -140,10 +140,41 @@ def run_selftest() -> dict[str, Any]:
                 t("Excel 的日期或數字讀錯了", "Excel dates or numbers were read incorrectly")
             )
             version = getattr(fastexcel, "__version__", "?")
+            # 大的 Excel 檔在工作程序裡讀、寫成暫存的 Parquet：實際開一個工作程序讀一次，結果要一樣
+            # （確認打包後的工作程序載入得了 fastexcel）
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+
+            from .i18n import lang
+            from .ingest import excel as excel_module
+
+            prefix = str(Path(tmp) / "excel-selftest")
+            job = (str(path), path.name, "明細", prefix, lang())  # i18n-ignore：工作表名稱
+            spawn = multiprocessing.get_context("spawn")
+            try:
+                with ProcessPoolExecutor(1, mp_context=spawn, max_tasks_per_child=1) as pool:
+                    staged = pool.submit(excel_module.stage_workbook, job).result()
+            except (
+                OSError,
+                RuntimeError,
+            ) as err:  # 開不了工作程序（BrokenProcessPool 也是 RuntimeError）
+                return t(
+                    f"讀回 {frame.height} 列，列號、日期、數字正確（fastexcel {version}）；"
+                    f"這台電腦不能開工作程序，大檔改在主程序讀（{type(err).__name__}）",
+                    f"Read back {plural(frame.height, 'row', 'rows')}; row numbers, dates and numbers "
+                    f"are correct (fastexcel {version}). This computer can't start worker processes, "
+                    f"so large files are read in the main process ({type(err).__name__})",
+                )
+            assert not isinstance(staged, str), staged
+            got = pl.read_parquet(staged.sheets[0].file)
+            assert got.equals(frame.drop("__source_file")), t(
+                "在工作程序讀 Excel 的結果和主程序不同",
+                "Reading Excel in a worker process gave a different result than the main process",
+            )
             return t(
-                f"讀回 {frame.height} 列，列號、日期、數字正確（fastexcel {version}）",
+                f"讀回 {frame.height} 列，列號、日期、數字正確（fastexcel {version}）；在工作程序讀，結果相同",
                 f"Read back {plural(frame.height, 'row', 'rows')}; row numbers, dates and numbers "
-                f"are correct (fastexcel {version})",
+                f"are correct (fastexcel {version}). Read in a worker process, same result",
             )
 
         def xml_spreadsheet() -> str:

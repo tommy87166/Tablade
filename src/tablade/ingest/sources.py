@@ -40,8 +40,9 @@ from typing import Any
 import polars as pl
 
 from tablade.dtypes import type_label
-from tablade.usage import worker_memory
+from tablade.usage import system_memory, worker_memory
 
+from ..i18n import lang as current_lang
 from ..i18n import t
 from . import excel, xml_sheet, zip_lines
 from .encoding import AUTO_ORDER, SUPPORTED, DecodeError
@@ -329,6 +330,7 @@ def clear_staging() -> None:
     with _lock:
         _cache.clear()
         _xml_cache.clear()
+        _excel_cache.clear()
         if _staging_lock is not None:
             _staging_lock.close()  # 先放開鎖檔，Windows 才刪得掉
             _staging_lock = None
@@ -507,6 +509,7 @@ def _shutdown_pool(wait: bool = False) -> None:
 def release_workers() -> None:
     """關掉平行轉碼的工作程序（「載入資料及預覽」「處理並匯出資料」跑完時）：不用時不佔記憶體
     （8 個工作程序合計約 260 MB），下次要轉碼再開。關掉之前先讀一次它們用到多少（狀態列的「最高」）。"""
+    _shutdown_excel_pool(wait=True)  # 讀 Excel 的工作程序（每個檔讀完就結束，這裡關掉閒著的）
     if _pool is None:
         return
     worker_memory()
@@ -1649,35 +1652,61 @@ def scan_parts(
         )
         return align(parts), files
     parts, files = [], []
-    for i, path in enumerate(resolve(entries, base_dir)):
-        name = display_name(path, base_dir)
-        if on_file is not None:
-            on_file(i, name)
-        if reader == "excel":
-            for part, info in _scan_excel(path, sheet, name, progress):
-                parts.append(part)
-                files.append(info)
-            continue
-        if excel.is_excel(path) and excel.file_kind(path) in excel.WORKBOOK_KINDS:
-            # 看內容：副檔名是 .xls、內容其實是文字的檔照樣讀；一般的 .xml 也可以逐行讀取
-            raise InputError(
-                t(
-                    f"「{name}」是 Excel 檔：讀取方式請選「Excel 工作表」",
-                    f'"{name}" is an Excel file: set "Read as" to "Excel sheet"',
-                )
-            )
-        if reader == "parquet":
-            lf, info = _scan_parquet(path, name, progress)
-            parts.append((name, lf))
-            files.append(info)
-            continue
-        prepared = prepare(
-            path, encoding, progress, lines=reader == "text_lines", errors=errors, breaks=breaks
-        )
-        lf, rows = _scan_one(prepared, reader, name)
-        parts.append((name, lf))
-        files.append(_source_file(name, prepared, rows))
+    paths = resolve(entries, base_dir)
+    batch = None
+    if reader == "excel":  # 大的 Excel 檔先交給工作程序同時讀，下面依序取結果
+        batch = _ExcelBatch(paths, [display_name(p, base_dir) for p in paths], sheet, progress)
+    try:
+        for i, path in enumerate(paths):
+            name = display_name(path, base_dir)
+            if on_file is not None:
+                on_file(i, name)
+            if reader == "excel":
+                for part, info in _scan_excel(path, sheet, name, progress, batch):
+                    parts.append(part)
+                    files.append(info)
+                continue
+            _scan_other(path, name, reader, encoding, progress, errors, breaks, parts, files)
+    except BaseException:
+        if batch is not None:
+            batch.close()
+        raise
+    if batch is not None and batch.jobs:
+        _shutdown_excel_pool()  # 讀完了：閒著的工作程序（每讀完一個檔會補開一個）也關掉
     return align(parts), files
+
+
+def _scan_other(
+    path: Path,
+    name: str,
+    reader: str,
+    encoding: str,
+    progress: Progress,
+    errors: str,
+    breaks: str,
+    parts: list[Part],
+    files: list[SourceFile],
+) -> None:
+    """不是 Excel 的一個來源檔（文字、CSV、Parquet）。"""
+    if excel.is_excel(path) and excel.file_kind(path) in excel.WORKBOOK_KINDS:
+        # 看內容：副檔名是 .xls、內容其實是文字的檔照樣讀；一般的 .xml 也可以逐行讀取
+        raise InputError(
+            t(
+                f"「{name}」是 Excel 檔：讀取方式請選「Excel 工作表」",
+                f'"{name}" is an Excel file: set "Read as" to "Excel sheet"',
+            )
+        )
+    if reader == "parquet":
+        lf, info = _scan_parquet(path, name, progress)
+        parts.append((name, lf))
+        files.append(info)
+        return
+    prepared = prepare(
+        path, encoding, progress, lines=reader == "text_lines", errors=errors, breaks=breaks
+    )
+    lf, rows = _scan_one(prepared, reader, name)
+    parts.append((name, lf))
+    files.append(_source_file(name, prepared, rows))
 
 
 def _source_file(name: str, prepared: Prepared, rows: int) -> SourceFile:
@@ -1812,28 +1841,296 @@ def _scan_parquet(path: Path, name: str, progress: Progress) -> tuple[pl.LazyFra
 
 
 def _scan_excel(
-    path: Path, sheet: str, name: str, progress: Progress
+    path: Path,
+    sheet: str,
+    name: str,
+    progress: Progress,
+    batch: _ExcelBatch | None = None,
 ) -> list[tuple[Part, SourceFile]]:
     """一個 Excel 檔：一個工作表一個來源；工作表是 ``*`` 時讀全部工作表，多一個 __sheet 欄。
 
     XML 試算表（看內容判斷，不看副檔名）走 ``_scan_xml_sheet``：串流解析成暫存的 Parquet。
+    其他的在工作程序裡讀、寫成暫存的 Parquet（``prepare_excel``；``batch`` 是同一次讀的好幾個檔，先送出去同時讀）。
     """
     if excel.file_kind(path) == excel.XML_SHEET:
         return _scan_xml_sheet(path, sheet, name, progress)
+    prepared = (
+        batch.get(path, name) if batch is not None else prepare_excel(path, name, sheet, progress)
+    )
+    book = prepared.workbook
+    with_sheet = sheet == excel.ALL_SHEETS
+    out = []
+    for one in book.sheets:
+        info = SourceFile(
+            name, book.bytes, book.sha256, "excel", one.rows, sheet=one.name if with_sheet else None
+        )
+        out.append(((info.name, _excel_frame(one, name, with_sheet)), info))
+    return out
+
+
+# ── Excel：在工作程序裡讀、寫成暫存的 Parquet（docs/excel-staging-plan.md）──────────────
+
+EXCEL_WORKER_MIN = 2 << 20
+"""Excel 檔至少這麼大才在工作程序裡讀（開一個工作程序約 0.1～0.5 秒，小檔在主程序讀比較快）。"""
+EXCEL_PEAK_FACTOR = 25
+EXCEL_PEAK_BASE = 100 << 20
+"""讀一個 Excel 檔最高要多少記憶體的估計：檔案大小 × 係數 ＋ 基本（實測 25 MB、50 萬列 × 8 欄的 xlsx 最高約 640 MB）。"""
+EXCEL_MEMORY_SHARE = 0.5
+"""同時在讀的 Excel 檔，估計的記憶體加起來不超過目前可用記憶體的這個比例（至少一次讀一個）。"""
+
+
+@dataclass(frozen=True)
+class ExcelPrepared:
+    folder: Path
+    workbook: excel.StagedWorkbook
+
+
+_excel_cache: dict[tuple[str, int, int, str], ExcelPrepared] = {}
+_excel_pool: ProcessPoolExecutor | None = None
+_excel_atexit = False
+
+
+class _WorkerDied(RuntimeError):
+    """讀 Excel 的工作程序開始讀了，卻意外結束（多半是記憶體不夠被系統結束）。"""
+
+
+def _excel_key(path: Path, sheet: str) -> tuple[str, int, int, str]:
+    stat = path.stat()
+    return (str(path.resolve()), stat.st_size, stat.st_mtime_ns, sheet)
+
+
+def _excel_cached(key: tuple[str, int, int, str]) -> ExcelPrepared | None:
+    with _lock:
+        cached = _excel_cache.get(key)
+    if cached is not None and all(Path(s.file).exists() for s in cached.workbook.sheets):
+        return cached
+    return None
+
+
+def _excel_folder(key: tuple[str, int, int, str]) -> Path:
+    folder = staging_dir() / ("excel-" + hashlib.sha256(repr(key).encode()).hexdigest()[:24])
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    return folder
+
+
+def _excel_estimate(path: Path) -> int:
+    return path.stat().st_size * EXCEL_PEAK_FACTOR + EXCEL_PEAK_BASE
+
+
+def _excel_budget() -> int:
+    """同時在讀的 Excel 檔，估計的記憶體加起來最多多少；讀不到可用記憶體時是 0（一次讀一個）。"""
+    memory = system_memory()
+    return int(memory[1] * EXCEL_MEMORY_SHARE) if memory else 0
+
+
+def _get_excel_pool() -> ProcessPoolExecutor:
+    """讀 Excel 的工作程序：每個檔一個新的程序（``max_tasks_per_child=1``），讀完就結束、記憶體馬上還給系統。
+    不共用平行轉碼的工作程序：那些會一直開著，讀過大檔的程序會留著讀檔時最高的記憶體。"""
+    global _excel_pool, _excel_atexit
+    if _excel_pool is None:
+        _excel_pool = ProcessPoolExecutor(
+            max(_workers(), 1),
+            mp_context=multiprocessing.get_context("spawn"),
+            max_tasks_per_child=1,
+        )
+        if not _excel_atexit:
+            atexit.register(_shutdown_excel_pool)
+            _excel_atexit = True
+    return _excel_pool
+
+
+def _shutdown_excel_pool(wait: bool = False) -> None:
+    global _excel_pool
+    if _excel_pool is not None:
+        _excel_pool.shutdown(wait=wait, cancel_futures=True)
+        _excel_pool = None
+
+
+def _excel_died(name: str) -> InputError:
+    return InputError(
+        t(
+            f"讀「{name}」時工作程序意外結束（可能是記憶體不夠）",
+            f'The worker process ended unexpectedly while reading "{name}" (possibly out of memory)',
+        )
+    )
+
+
+def _excel_result(result: excel.StagedWorkbook | str, folder: Path) -> excel.StagedWorkbook:
+    if isinstance(result, str):
+        shutil.rmtree(folder, ignore_errors=True)
+        raise InputError(result)
+    return result
+
+
+class _ExcelJob:
+    """一個 Excel 檔：在主程序讀，或交給工作程序（``submit``）再等結果（``result``）。"""
+
+    def __init__(self, path: Path, name: str, sheet: str) -> None:
+        self.path, self.name, self.sheet = path, name, sheet
+        self.key = _excel_key(path, sheet)
+        self.folder: Path | None = None
+        self.future: Any = None
+        self.estimate = _excel_estimate(path)
+
+    def job(self) -> excel.ExcelJob:
+        self.folder = _excel_folder(self.key)
+        prefix = str(self.folder / "s")
+        return (str(self.path), self.name, self.sheet, prefix, current_lang())
+
+    def submit(self) -> None:
+        """交給工作程序；開不了時丟出 ``PoolUnavailable``。"""
+        try:
+            self.future = _get_excel_pool().submit(excel.stage_workbook, self.job())
+        except (OSError, RuntimeError, BrokenProcessPool) as err:
+            raise PoolUnavailable(str(err)) from err
+
+    def run_here(self) -> ExcelPrepared:
+        result = excel.stage_workbook(self.job())
+        return self._store(result)
+
+    def result(self) -> ExcelPrepared:
+        """等工作程序讀完。開始讀了才意外結束時丟出 ``_WorkerDied``；程序根本沒開起來時丟出 ``PoolUnavailable``。"""
+        assert self.folder is not None
+        try:
+            result = self.future.result()
+        except BrokenProcessPool as err:
+            started = (self.folder / "s.started").exists()
+            shutil.rmtree(self.folder, ignore_errors=True)
+            if started:
+                raise _WorkerDied(self.name) from err
+            raise PoolUnavailable(str(err)) from err
+        return self._store(result)
+
+    def _store(self, result: excel.StagedWorkbook | str) -> ExcelPrepared:
+        assert self.folder is not None
+        prepared = ExcelPrepared(self.folder, _excel_result(result, self.folder))
+        with _lock:
+            _excel_cache[self.key] = prepared
+        return prepared
+
+    def cancel(self) -> None:
+        if self.future is not None:
+            self.future.cancel()
+
+
+class _ExcelBatch:
+    """同一次要讀的好幾個 Excel 檔：大的先交給工作程序（估計的記憶體加起來不超過 ``_excel_budget()``），
+    依檔案清單的順序取結果（``get``），每取一個就再送下一個。小檔、開不了工作程序時在主程序讀。"""
+
+    def __init__(self, paths: list[Path], names: list[str], sheet: str, progress: Progress) -> None:
+        self.progress, self.sheet = progress, sheet
+        self.jobs: dict[Path, _ExcelJob] = {}
+        self.queue: list[_ExcelJob] = []
+        for path, name in zip(paths, names, strict=True):
+            if excel.file_kind(path) not in excel.FASTEXCEL_KINDS:
+                continue  # XML 試算表、讀不了的檔：輪到時照原本的方式處理（錯誤訊息也一樣）
+            job = _ExcelJob(path, name, sheet)
+            if _excel_cached(job.key) is not None:
+                continue
+            self.jobs[path] = job
+            if _workers() and path.stat().st_size >= EXCEL_WORKER_MIN:
+                self.queue.append(job)
+        self.budget = _excel_budget()
+        self.running: list[_ExcelJob] = []
+        self._fill()
+
+    def _fill(self) -> None:
+        while self.queue and _workers():
+            job = self.queue[0]
+            used = sum(j.estimate for j in self.running)
+            if self.running and used + job.estimate > self.budget:
+                return
+            try:
+                job.submit()
+            except PoolUnavailable:
+                self._give_up()
+                return
+            self.running.append(self.queue.pop(0))
+
+    def _give_up(self) -> None:
+        """開不了工作程序：這次開著的期間都在主程序讀（和平行轉碼一樣）。"""
+        _give_up_pool()
+        _shutdown_excel_pool()
+        for job in self.running:
+            job.future = None
+        self.running.clear()
+        self.queue.clear()
+
+    def get(self, path: Path, name: str) -> ExcelPrepared:
+        job = self.jobs.get(path)
+        if job is None:  # 快取裡有的（或不是工作簿的檔：照原本的方式報錯）
+            return prepare_excel(path, name, self.sheet, self.progress)
+        _report(self.progress, t("讀取 Excel", "Reading Excel"), job.name, 0, 0)
+        try:
+            if job in self.queue:  # 輪到了還沒送出去（記憶體額度不夠）：現在送
+                self.queue.remove(job)
+                try:
+                    job.submit()
+                    self.running.append(job)
+                except PoolUnavailable:
+                    self._give_up()
+            if job not in self.running:
+                return job.run_here()
+            try:
+                prepared = job.result()
+            except PoolUnavailable:
+                self._give_up()
+                return job.run_here()
+            finally:
+                if job in self.running:
+                    self.running.remove(job)
+            self._fill()
+            return prepared
+        except _WorkerDied:
+            self.close()
+            raise _excel_died(job.name) from None
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """出錯時：還沒開始的不用讀了，關掉讀 Excel 的工作程序。"""
+        for job in self.running + self.queue:
+            job.cancel()
+        self.running.clear()
+        self.queue.clear()
+        _shutdown_excel_pool()
+
+
+def prepare_excel(path: Path, name: str, sheet: str, progress: Progress = None) -> ExcelPrepared:
+    """一個 Excel 檔寫成暫存的 Parquet（依路徑＋大小＋修改時間＋工作表快取）。大檔在工作程序裡讀。
+
+    讀不了時丟出 ``InputError``；工作程序開始讀了才意外結束時也是（多半是記憶體不夠，不在主程序重讀）。
+    """
+    job = _ExcelJob(path, name, sheet)
+    cached = _excel_cached(job.key)
+    if cached is not None:
+        return cached
     _report(progress, t("讀取 Excel", "Reading Excel"), name, 0, 0)
-    size, digest = path.stat().st_size, excel.sha256(path)
+    if not (_workers() and path.stat().st_size >= EXCEL_WORKER_MIN):
+        return job.run_here()
     try:
-        if sheet != excel.ALL_SHEETS:
-            frame = excel.read_sheet(path, sheet, name)
-            return [((name, frame.lazy()), SourceFile(name, size, digest, "excel", frame.height))]
-        out = []
-        for one in excel.sheet_names(path):
-            frame = excel.read_sheet(path, one, name, with_sheet=True)
-            info = SourceFile(name, size, digest, "excel", frame.height, sheet=one)
-            out.append(((info.name, frame.lazy()), info))
-        return out
-    except excel.ExcelError as err:
-        raise InputError(str(err)) from None
+        job.submit()
+        prepared = job.result()
+        _shutdown_excel_pool()
+        return prepared
+    except PoolUnavailable:
+        _give_up_pool()
+        _shutdown_excel_pool()
+        return job.run_here()
+    except _WorkerDied:
+        _shutdown_excel_pool()
+        raise _excel_died(name) from None
+
+
+def _excel_frame(sheet: excel.StagedSheet, name: str, with_sheet: bool) -> pl.LazyFrame:
+    """一個工作表的 LazyFrame：欄位和 ``excel.read_sheet`` 一樣。"""
+    columns = [excel.column_letter(i) for i in range(sheet.width)]
+    sheet_column = [pl.lit(sheet.name, dtype=pl.String).alias(SHEET)] if with_sheet else []
+    return pl.scan_parquet(sheet.file).select(
+        pl.lit(name, dtype=pl.String).alias(SOURCE_FILE), *sheet_column, LINE_NO, *columns
+    )
 
 
 # ── XML 試算表（docs/xml-spreadsheet-plan.md）──────────────────────────────
@@ -2360,6 +2657,11 @@ def _peek_one(path: Path, reader: str, encoding: str, sheet: str) -> list[str]:
                 )
             ) from None
     if reader == "excel":
+        if excel.file_kind(path) in excel.FASTEXCEL_KINDS:
+            # calamine 只看第一列也要讀完整張表：走同一個暫存與快取（大檔在工作程序裡讀，之後載入不用再讀）
+            book = prepare_excel(path, path.name, sheet).workbook
+            width = max((one.width for one in book.sheets), default=0)
+            return [excel.column_letter(i) for i in range(width)]
         try:
             return excel.peek_columns(path, sheet)
         except excel.ExcelError as err:

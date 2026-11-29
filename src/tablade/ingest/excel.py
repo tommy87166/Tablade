@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
@@ -53,6 +54,8 @@ OLE, ZIP, XML_SHEET, XML, HTML, TEXT, EMPTY, UNKNOWN = (
 )
 WORKBOOK_KINDS = (OLE, ZIP, XML_SHEET)
 """這些內容是 Excel 讀得了的檔；文字讀法遇到時提示改選「Excel 工作表」。"""
+FASTEXCEL_KINDS = (OLE, ZIP)
+"""用 fastexcel 讀的（XML 試算表另外串流解析）。"""
 SNIFF_BYTES = 64 << 10
 _MATCHING = {OLE: (".xls",), ZIP: (".xlsx", ".xlsm", ".xlsb", ".ods")}
 """內容和副檔名對得上：fastexcel 看副檔名開檔，對不上時改成把內容交給它。"""
@@ -311,6 +314,58 @@ def read_sheet(path: Path, sheet: str, name: str, with_sheet: bool = False) -> p
         pl.int_range(1, frame.height + 1, dtype=pl.Int64).alias(LINE_NO),
         *columns,
     )
+
+
+STAGED_ROW_GROUP = 8_192
+"""暫存 Parquet 每個 row group 最多幾列（和其他暫存一樣：串流讀回來時一次解開一個 row group）。"""
+
+
+@dataclass(frozen=True)
+class StagedSheet:
+    name: str
+    file: str
+    """暫存的 Parquet：``__line_no``、``A``、``B``…（沒有 ``__source_file``、``__sheet``，掃描時才加）。"""
+    rows: int
+    width: int
+
+
+@dataclass(frozen=True)
+class StagedWorkbook:
+    sheets: tuple[StagedSheet, ...]
+    bytes: int
+    sha256: str
+
+
+ExcelJob = tuple[str, str, str, str, str]
+"""讀一個 Excel 檔：（檔案, 顯示名稱, 工作表（名稱、空白是第一個、``*`` 是全部）, 暫存檔的前綴, 語言）。"""
+
+
+def stage_workbook(job: ExcelJob) -> StagedWorkbook | str:
+    """讀一個 Excel 檔、每個工作表寫成一個暫存的 Parquet（工作程序或主程序執行，docs/excel-staging-plan.md）。
+
+    讀出來的值和 ``read_sheet`` 一樣。讀不了時回傳錯誤訊息（用 ``job`` 帶來的語言）；寫檔失敗等其他錯誤照原樣丟出。
+    一開始先寫一個 ``<前綴>.started``：工作程序意外結束時，主程序看它分得出「開始讀了才結束」和「根本沒開起來」。
+    """
+    from ..i18n import set_lang
+
+    path_text, name, sheet, prefix, lang = job
+    Path(prefix + ".started").touch()
+    set_lang(lang)
+    path = Path(path_text)
+    try:
+        targets = sheet_names(path) if sheet == ALL_SHEETS else [sheet]
+        staged = []
+        for i, one in enumerate(targets):
+            frame = read_sheet(path, one, name)
+            target = f"{prefix}-{i:04d}.parquet"
+            frame.drop(SOURCE_FILE).write_parquet(
+                target, compression="zstd", row_group_size=STAGED_ROW_GROUP
+            )
+            staged.append(StagedSheet(one, target, frame.height, frame.width - 2))
+            del frame
+    except ExcelError as err:
+        return str(err)
+    return StagedWorkbook(tuple(staged), path.stat().st_size, sha256(path))
 
 
 def peek_columns(path: Path, sheet: str) -> list[str]:

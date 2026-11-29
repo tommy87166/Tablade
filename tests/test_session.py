@@ -844,7 +844,8 @@ def test_recipe_dict_and_old_format(data, tmp_path):
 
 def test_sampled_steps_lists_every_whole_source_step(data, monkeypatch):
     """抽樣模式下列出每一個用樣本算的步驟（移除重複、群組彙總、樞紐），包括往上讀到的階段的；
-    停用的、還沒算到的不算，已經「完整跑一次」的階段也不算。"""
+    停用的、還沒算到的不算。讀進來的階段「完整跑一次」過還是算：後面的階段用的是它的樣本
+    （docs/excel-staging-plan.md 第 8 項；只被結合的才用完整的結果，見 test_full_run_result_stays_on_disk）。"""
     from tablade import session as session_module
 
     monkeypatch.setattr(session_module, "SAMPLE_THRESHOLD", 5)
@@ -864,9 +865,9 @@ def test_sampled_steps_lists_every_whole_source_step(data, monkeypatch):
     assert s.state()["preview"]["sampled_steps"] == [upstream, own]
     s.select(n - 1)  # 還沒算到這個階段自己的移除重複
     assert s.state()["preview"]["sampled_steps"] == [upstream]
-    s.full_run(1)  # 文字明細用全部資料算過
+    s.full_run(1)  # 文字明細用全部資料算過：這個階段讀的還是它的樣本
     s.select(len(s.steps))
-    assert s.state()["preview"]["sampled_steps"] == [own]
+    assert s.state()["preview"]["sampled_steps"] == [upstream, own]
 
 
 def test_full_run_only_runs_the_stages_it_needs(data, monkeypatch):
@@ -908,6 +909,33 @@ def test_full_run_replaces_a_sampled_right_table(data, monkeypatch):
     s.select_stage(0)
     s.add_step("remove_blank_rows")
     assert not s.state()["stages"][0]["full"]
+
+
+def test_full_run_result_stays_on_disk(data, monkeypatch):
+    """「完整跑一次」的結果留在暫存的 Parquet、不讀進記憶體：結合的右表串流讀它；
+    讀這個階段的後面階段照樣用樣本（docs/excel-staging-plan.md 第 8 項）。"""
+    from tablade import session as session_module
+
+    monkeypatch.setattr(session_module, "SAMPLE_THRESHOLD", 5)
+    monkeypatch.setattr(session_module, "SAMPLE_HEAD", 2)
+    monkeypatch.setattr(session_module, "SAMPLE_TAIL", 1)
+    s = combined(data)
+    before = s._stage_input(3)[0]  # 預設階段讀 @文字明細、@Excel明細（樣本）
+    s.full_run(0)  # 品項對照：預設階段結合的右表
+    _, path, rows = s._full[s.stages[0]["uid"]]
+    assert isinstance(path, Path) and path.exists() and rows == 6
+    right = s._ref_result(0)
+    assert isinstance(right[0], pl.LazyFrame) and right[2] is False and right[3] is True
+    assert right[0].collect().equals(pl.read_parquet(path))
+    s.full_run(1)  # 文字明細：被預設階段讀進來
+    assert s._stage_input(3)[0].equals(before) and s._stage_input(3)[2]  # 還是樣本
+    assert s.state()["stages"][1]["full"] and not s.state()["stages"][1]["sampled"]
+    # 同一個階段再完整跑一次（上游改了之後）：之前的暫存檔刪掉
+    s.select_stage(0)
+    s.add_step("remove_blank_rows")
+    assert s._full_result(0) is None
+    s.full_run(0)
+    assert not path.exists() and s._full[s.stages[0]["uid"]][1].exists()
 
 
 def test_pivot_values_are_read_from_data(data, monkeypatch):
